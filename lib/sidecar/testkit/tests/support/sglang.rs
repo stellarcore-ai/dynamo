@@ -429,6 +429,13 @@ macro_rules! delegate_service {
                 Ok(Response::new(opened.wrap(response.into_inner())))
             }
 
+            async fn abort(&self, request: Request<pb::AbortRequest>) -> Result<Response<pb::AbortResponse>, Status> {
+                if !request.get_ref().abort_all {
+                    self.control.record_abort(&request.get_ref().rid);
+                }
+                self.inner.abort(request).await
+            }
+
             async fn watch_engine_state(
                 &self,
                 _request: Request<pb::WatchEngineStateRequest>,
@@ -501,7 +508,6 @@ delegate_service! {
     detokenize(pb::DetokenizeRequest) -> pb::DetokenizeResponse;
     list_models(pb::ListModelsRequest) -> pb::ListModelsResponse;
     get_load(pb::GetLoadRequest) -> pb::GetLoadResponse;
-    abort(pb::AbortRequest) -> pb::AbortResponse;
     flush_cache(pb::FlushCacheRequest) -> pb::FlushCacheResponse;
     pause_generation(pb::PauseGenerationRequest) -> pb::PauseGenerationResponse;
     continue_generation(pb::ContinueGenerationRequest) -> pb::ContinueGenerationResponse;

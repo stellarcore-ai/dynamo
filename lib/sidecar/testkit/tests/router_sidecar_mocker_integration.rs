@@ -964,7 +964,7 @@ async fn prefill_router_preserves_handoff_failure_and_cancellation<
     P: HandoffFixture<D>,
     D: ProcessFixture,
 >() {
-    let env = Environment::new().await;
+    let mut env = Environment::new().await;
     let prefill_control = Controller::default();
     let decode_control = Controller::default();
     let mut prefill_peer = P::start(
@@ -985,7 +985,14 @@ async fn prefill_router_preserves_handoff_failure_and_cancellation<
         },
     )
     .await;
+    if P::HAS_BOOTSTRAP {
+        env.child_env.extend([
+            ("DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT", "1"),
+            ("DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT", "1"),
+        ]);
+    }
     let mut prefill = env.spawn::<P>(&prefill_peer.endpoint(), DisaggregationMode::Prefill, 5);
+    env.child_env.clear();
     let mut decode = env.spawn::<D>(&decode_peer.endpoint(), DisaggregationMode::Decode, 5);
     let prefill_router = env.ready("prefill").await;
     let decode_router = env.ready("backend").await;
@@ -1144,7 +1151,44 @@ async fn prefill_router_preserves_handoff_failure_and_cancellation<
     if P::HAS_BOOTSTRAP {
         assert!(!prefill_observation.reached(Event::Dropped));
         P::assert_handoff(&prefill_observation, &decode_observation, "cancel-handoff");
-        prefill_observation.release();
+        // Keep the first engine call open and cancel a second request in
+        // the real sidecar's admission queue, before it can reach Generate.
+        let waiting = prefill_control.request("queued-handoff", RequestPlan::default());
+        let request = env.request("queued-handoff", 3);
+        let queued_ctx = request.context();
+        bounded(
+            "cancel a queued prefill while the engine slot stays occupied",
+            async {
+                tokio::join!(
+                    async {
+                        if let Ok(stream) = router.generate(request, decode_router.clone()).await {
+                            outputs(stream).await;
+                        }
+                    },
+                    async {
+                        prefill.wait_for_admission_queue(1).await;
+                        queued_ctx.kill();
+                        prefill.wait_for_admission_queue(0).await;
+                    },
+                );
+            },
+        )
+        .await;
+        assert!(!waiting.reached(Event::Received));
+        assert!(!prefill_observation.reached(Event::Dropped));
+        // A graceful local stop leaves the staged handoff intact. A disconnected
+        // client kills the request, including its still-pending SGLang Generate.
+        context.kill();
+        bounded(
+            "prefill exact-ID native Abort",
+            prefill_observation.wait(Event::Aborted),
+        )
+        .await;
+        bounded(
+            "prefill gRPC Generate closed after client disconnect",
+            prefill_observation.wait(Event::Dropped),
+        )
+        .await;
     } else {
         // The prefill has finished, so only the decode leg releases its KV.
         // Nothing reports when the stop reaches the decode worker, so allow it

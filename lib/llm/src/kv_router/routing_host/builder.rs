@@ -180,6 +180,8 @@ fn has_engine_output(item: &Annotated<LLMEngineOutput>) -> bool {
                             .content_parts
                             .as_ref()
                             .is_some_and(|parts| !parts.is_empty())
+                        // The SGLang sidecar sets engine_data only after receiving
+                        // an engine response, never for its bootstrap announcement.
                         || out.engine_data.is_some()
                 }
             })

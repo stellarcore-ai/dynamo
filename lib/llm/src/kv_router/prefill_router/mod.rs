@@ -28,7 +28,6 @@ use futures::stream::{self, StreamExt};
 use crate::{
     discovery::{ModelManager, WorkerSetTarget, WorkerSetTargetId},
     kv_router::{RoutingHost, SelectionPolicySource, routing_host::PrefillDispatch},
-    local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1,
     protocols::common::{
         extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
@@ -620,18 +619,19 @@ impl
             } = router
                 .select_and_dispatch_prefill(prefill_context, |request, target| {
                     let prepared = self.prepare_prefill_dispatch(request, target, endpoint_id)?;
-                    let prefill_supports_cancellation =
-                        self.model_manager.worker_supports_runtime_capability(
-                            endpoint_id,
-                            prepared.worker_id,
-                            DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-                        );
-                    if let Some(guard) = cancellation::arm_for(
-                        prefill_supports_cancellation,
+                    let forwarding = cancellation::Forward::for_worker(
                         self.decode_supports_prefill_cancellation,
-                        engine_ctx.clone(),
-                        Arc::downgrade(&prefill_ctx),
-                    ) {
+                        |cap| {
+                            self.model_manager.worker_supports_runtime_capability(
+                                endpoint_id,
+                                prepared.worker_id,
+                                cap,
+                            )
+                        },
+                    );
+                    if let Some(guard) = forwarding
+                        .and_then(|mode| mode.arm(engine_ctx.clone(), Arc::downgrade(&prefill_ctx)))
+                    {
                         prefill_ctx.retain(guard);
                     }
                     Ok(prepared)
@@ -777,8 +777,8 @@ impl
     }
 }
 
-/// Prefill must survive client cancellation once decode needs its KV transfer.
-/// Copy request identity and metadata, but keep a separate cancellation controller.
+/// Copy request identity and metadata. The chosen workers determine which
+/// cancellation signals can be forwarded to the separate prefill controller.
 fn independent_prefill_context(
     request: PreprocessedRequest,
     source: &Context<()>,

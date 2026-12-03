@@ -203,7 +203,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::kv_router::prefill_router::cancellation::arm_for;
+    use crate::kv_router::prefill_router::cancellation::Forward;
 
     fn prefill_stream(
         items: Vec<Annotated<LLMEngineOutput>>,
@@ -402,6 +402,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefill_without_paired_cancellation_waits_for_the_bootstrap_result() {
+        use futures::FutureExt;
+
+        let client = Context::new(()).context();
+        let prefill = Context::new(()).context();
+        let _guard = Forward::KillOnly.arm(client.clone(), Arc::downgrade(&prefill));
+        let bootstrap = Annotated::from_data(LLMEngineOutput {
+            disaggregated_params: Some(json!({
+                "bootstrap_host": "prefill", "bootstrap_port": 1, "bootstrap_room": 7,
+            })),
+            ..Default::default()
+        });
+        let (result, engine) = tokio::sync::oneshot::channel();
+        let items = stream::iter([bootstrap]).chain(stream::once(async { engine.await.unwrap() }));
+        let response = ResponseStream::new(Box::pin(items), prefill.clone());
+        let PrefillCompletion::Handoff {
+            completion: Some(task),
+            ..
+        } = PrefillRouter::consume_prefill_stream(response, None, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected an active bootstrap observer");
+        };
+        client.stop_generating();
+        let mut wait = Box::pin(task.wait());
+        assert!(wait.as_mut().now_or_never().is_none());
+        assert!(!prefill.is_stopped());
+        result
+            .send(Annotated::from_error("bootstrap timed out"))
+            .unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("bootstrap timed out"));
+    }
+
+    #[tokio::test]
     async fn bootstrap_drain_retains_teardown_guard_until_stream_finishes() {
         let first = Annotated::from_data(LLMEngineOutput {
             disaggregated_params: Some(json!({
@@ -425,8 +464,8 @@ mod tests {
         let client = client_context.context();
         let prefill = prefill_context.context();
         let response = ResponseStream::new(Box::pin(stream), prefill.clone());
-        let cancel_guard = arm_for(true, true, client.clone(), Arc::downgrade(&prefill)).unwrap();
-        prefill.retain(cancel_guard);
+        let cancel_guard = Forward::StopAndKill.arm(client.clone(), Arc::downgrade(&prefill));
+        prefill.retain(cancel_guard.unwrap());
         drop(teardown);
 
         PrefillRouter::consume_prefill_stream(response, None, Some(task_guard))

@@ -189,8 +189,13 @@ pub const SGLANG_SYSTEMONE_SERIAL_V1: &str = "sglang_systemone_serial_v1";
 /// at any point before the prefill stream finishes.
 ///
 /// Both prefill and decode workers must advertise this versioned capability.
-/// Absence is conservative and leaves remote prefill cancellation disabled.
+/// Without paired support, only workers advertising [`DISAGG_PREFILL_KILL_V1`]
+/// receive hard kills.
 pub const DISAGG_PREFILL_CANCEL_ANYTIME_V1: &str = "disagg_prefill_cancel_anytime_v1";
+
+/// The selected prefill worker accepts exact-request hard kills from a disconnected
+/// client. Graceful stops still require the paired cancel-anytime contract.
+pub const DISAGG_PREFILL_KILL_V1: &str = "disagg_prefill_kill_v1";
 
 /// Tokenizer backend used by the Rust preprocessor for BPE tokenizer.json models.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

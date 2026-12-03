@@ -39,6 +39,7 @@ pub struct Environment {
     root: TempDir,
     pub model: String,
     pub namespace: String,
+    pub child_env: Vec<(&'static str, &'static str)>,
     pub runtime: DistributedRuntime,
 }
 
@@ -73,6 +74,7 @@ impl Environment {
             root,
             model: model.to_string_lossy().into_owned(),
             namespace,
+            child_env: Vec::new(),
             runtime,
         }
     }
@@ -325,6 +327,7 @@ impl Process {
                 command.env_remove(key);
             }
         }
+        command.envs(env.child_env.iter().copied());
         if from_env {
             command.env("DYN_SIDECAR_GRPC_ENDPOINT", endpoint);
         } else {
@@ -420,6 +423,48 @@ impl Process {
         })
         .await
         .unwrap_or_else(|_| panic!("sidecar did not exit\n{}", self.logs()))
+    }
+
+    pub async fn wait_for_admission_queue(&self, expected: u64) {
+        let address = self
+            .logs()
+            .lines()
+            .find_map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+                let message = entry["message"].as_str()?;
+                let (_, address) = message.split_once("system status server bound to: ")?;
+                address.parse::<std::net::SocketAddr>().ok()
+            })
+            .expect("sidecar metrics endpoint");
+        let endpoint = format!("http://{address}/metrics");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        loop {
+            let body = client
+                .get(&endpoint)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let mut counts = body
+                .lines()
+                .filter(|line| line.starts_with("dynamo_backend_admission_request_queue_count{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                });
+            if counts
+                .next()
+                .is_some_and(|first| first + counts.sum::<u64>() == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub fn logs(&self) -> String {

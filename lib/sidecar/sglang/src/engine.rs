@@ -15,7 +15,8 @@ use dynamo_backend_common::{
     PreprocessedRequest, RuntimeConfig, WorkerConfig, usage,
 };
 use dynamo_llm::local_model::runtime_config::{
-    TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
+    DISAGG_PREFILL_KILL_V1, TOKEN_BUDGET_RUNTIME_KEY,
+    TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_sidecar_common::{
     EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
@@ -1220,6 +1221,9 @@ fn build_engine_config(
         "grpc_service".to_string(),
         Value::String("sglang.runtime.v1.SglangService".to_string()),
     );
+    if mode.is_prefill() {
+        runtime_data.insert(DISAGG_PREFILL_KILL_V1.to_owned(), Value::Bool(true));
+    }
     if let Some(total_tokens) =
         hicache_native_offloading_capacity(&discovery.server_info, &discovery.model_info)
     {
@@ -1270,12 +1274,12 @@ mod tests {
     use clap::Parser;
     use dynamo_backend_common::{BackendError, ErrorType, ModelInput};
     use dynamo_sidecar_common::GrpcEndpoint;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{
-        Args, DisaggregationMode, DiscoveredKvEventSource, Discovery, EngineConfig,
-        SglangSidecarEngine, build_engine_config, combined_token_limit, discover_kv_event_sources,
-        discovery_bootstrap_port, engine_sets_chat_template_defaults,
+        Args, DISAGG_PREFILL_KILL_V1, DisaggregationMode, DiscoveredKvEventSource, Discovery,
+        EngineConfig, SglangSidecarEngine, build_engine_config, combined_token_limit,
+        discover_kv_event_sources, discovery_bootstrap_port, engine_sets_chat_template_defaults,
         hicache_native_offloading_capacity, kv_event_connect_host, omitted_max_tokens_default,
         resolve_bootstrap_host_with_local, sglang_eagle_enabled,
     };
@@ -1568,15 +1572,18 @@ mod tests {
             DisaggregationMode::Decode,
             DisaggregationMode::Prefill,
         ] {
-            let llm = build_engine_config(
+            let config = build_engine_config(
                 &discovery(json!({})),
                 mode,
                 Some("prefill.example".into()),
                 Some(8998),
             )
-            .unwrap()
-            .llm
             .unwrap();
+            assert_eq!(
+                config.runtime_data.get(DISAGG_PREFILL_KILL_V1),
+                mode.is_prefill().then_some(&Value::Bool(true))
+            );
+            let llm = config.llm.unwrap();
             assert_eq!(
                 llm.bootstrap_host.as_deref(),
                 mode.is_prefill().then_some("prefill.example")

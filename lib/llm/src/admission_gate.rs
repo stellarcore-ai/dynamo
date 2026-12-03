@@ -4965,6 +4965,88 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dropping_a_prefill_error_held_in_transport_releases_both_slots() {
+        use crate::protocols::common::llm_backend::LLMEngineOutput;
+        use dynamo_runtime::engine::ResponseStream;
+
+        for failure in [
+            Annotated::from_error("bootstrap timed out"),
+            Annotated::from_data(LLMEngineOutput::cancelled()),
+            Annotated::from_data(LLMEngineOutput::error("bootstrap failed".into())),
+        ] {
+            let gate = gate(1, 1, 1);
+            let items = [Annotated::from_data(LLMEngineOutput::default()), failure];
+            let mut stream = gate
+                .admit_inner(None, None, async {
+                    Ok(
+                        ResponseStream::new(
+                            Box::pin(futures::stream::iter(items)),
+                            engine_context(),
+                        ) as EngineStream<Annotated<LLMEngineOutput>>,
+                    )
+                })
+                .await
+                .unwrap();
+            stream.next().await.unwrap();
+            assert_eq!(published(&gate), (1, 1, 0), "bootstrap has not finished");
+            let _terminal_in_transport = stream.next().await.unwrap();
+            // A slow transport may hold the stream at its last frame. Teardown
+            // must release capacity even if the ingress never polls EOF.
+            assert_eq!(published(&gate).0, 1);
+            assert_eq!(admissions(&gate), (1, 0));
+            drop(stream);
+            assert_eq!(published(&gate), (0, 0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn prefill_queue_replacement_keeps_gauges_full_but_advances_admissions() {
+        let gate = gate(1, 1, 1);
+        let first = gate
+            .admit_inner(None, None, generate_then_hold(vec![]))
+            .await
+            .unwrap();
+        let mut replacement = Box::pin(gate.admit_inner(None, None, generate_then_hold(vec![])));
+        assert!(replacement.as_mut().now_or_never().is_none());
+        assert_eq!(published(&gate), (1, 1, 1));
+        assert_eq!(admissions(&gate), (1, 0));
+        drop(first);
+        let next = replacement.await.unwrap();
+        assert_eq!(published(&gate), (1, 1, 0));
+        assert_eq!(admissions(&gate), (1, 1));
+        drop(next);
+        assert_eq!(published(&gate), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_killed_prefill_waiter_never_reaches_generate() {
+        let gate = gate(1, 1, 1);
+        let first = gate
+            .admit_inner(None, None, generate_then_hold(vec![]))
+            .await
+            .unwrap();
+        let ctx = engine_context();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let mut waiter = Box::pin(gate.admit(&ctx, None, generate(entered.clone(), ctx.clone())));
+        assert!(waiter.as_mut().now_or_never().is_none());
+        assert_eq!(published(&gate), (1, 1, 1));
+        ctx.kill();
+        let error = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().error_type(),
+            ErrorType::Cancelled
+        );
+        assert_eq!(published(&gate), (1, 1, 0));
+        drop(first);
+        assert_eq!(entered.load(Ordering::SeqCst), 0);
+        assert_eq!(outcomes(&gate), (2, 1, 0, 0, 1));
+        assert_eq!(published(&gate), (0, 0, 0));
+    }
+
     /// A first token admits the next queued request while the stream that
     /// answered keeps running and keeps its request capacity until it ends.
     #[tokio::test]

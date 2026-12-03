@@ -60,6 +60,7 @@ pub struct RequestPlan {
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
     Received,
+    Aborted,
     Checkpoint,
     Dropped,
 }
@@ -67,6 +68,7 @@ pub enum Event {
 #[derive(Clone, Copy, Default)]
 struct Progress {
     received: bool,
+    aborted: bool,
     checkpoint: bool,
     dropped: bool,
 }
@@ -75,6 +77,7 @@ impl Progress {
     fn reached(self, event: Event) -> bool {
         match event {
             Event::Received => self.received,
+            Event::Aborted => self.aborted,
             Event::Checkpoint => self.checkpoint,
             Event::Dropped => self.dropped,
         }
@@ -187,6 +190,16 @@ impl<P: Protocol> Controller<P> {
         );
         requests.insert(request_id.to_owned(), handle.clone());
         handle
+    }
+
+    /// Observe an exact-ID native abort, independently of the Generate stream closing.
+    pub fn record_abort(&self, id: &str) {
+        if let Some(handle) = self.requests.lock().unwrap().get(id) {
+            handle
+                .0
+                .progress
+                .send_modify(|progress| progress.aborted = true);
+        }
     }
 
     /// Bind `plan` to the next request whose id was not registered with [`Self::request`].
