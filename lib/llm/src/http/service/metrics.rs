@@ -6123,7 +6123,9 @@ mod tests {
                 );
             });
             let checked =
-                match check_for_backend_error(observed, BackendErrorCheck::UntilFirstEvent).await {
+                match check_for_backend_error(observed, BackendErrorCheck::UntilFirstEvent, None)
+                    .await
+                {
                     Ok(checked) => checked,
                     Err(_) => return (registry, Err(Rejected::Preflight)),
                 };

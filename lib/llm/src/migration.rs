@@ -961,6 +961,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn engine_request_failures_do_not_migrate() {
+        for class in [
+            ErrorType::DeadlineExceeded,
+            ErrorType::CapacityExhausted,
+            ErrorType::Backend(BackendError::Cancelled),
+        ] {
+            assert!(!is_migratable(&DynamoError::builder().class(class).build()));
+        }
+    }
+
     // Migration short-circuits on any blocking semantic reason in the chain, so
     // pre_stream_failure_error must withhold those reasons before attaching a cause.
     #[test]

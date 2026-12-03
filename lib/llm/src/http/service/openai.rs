@@ -1494,7 +1494,11 @@ async fn completions_single(
         // the first item maps to its HTTP status instead of an SSE frame
         // behind an HTTP 200.
         let stream = until_client_disconnects(
-            check_for_backend_error_info(stream, state.streaming_backend_error_check()),
+            check_for_backend_error_info(
+                stream,
+                state.streaming_backend_error_check(),
+                Some(ctx.clone()),
+            ),
             &ctx,
         )
         .await
@@ -1571,13 +1575,17 @@ async fn completions_single(
         // Preserve typed backend errors before the completions aggregator turns
         // them into strings. In particular, Python ValueError/TypeError arrives
         // as Backend(InvalidArgument) and must remain an HTTP 400.
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
-            })?;
+        let stream = check_for_backend_error(
+            stream,
+            BackendErrorCheck::UntilFirstEvent,
+            Some(ctx.clone()),
+        )
+        .await
+        .map_err(|error_response| {
+            tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+            inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+            error_response
+        })?;
 
         let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
             .await
@@ -1691,6 +1699,7 @@ type BoxedCompletionResponseStream =
 async fn check_completion_batch_streams<S>(
     streams: Vec<S>,
     check: BackendErrorCheck,
+    ctx: Option<Arc<dyn AsyncEngineContext>>,
 ) -> Result<Vec<BoxedCompletionResponseStream>, BackendErrorInfo>
 where
     S: futures::Stream<Item = Annotated<NvCreateCompletionResponse>> + Send + 'static,
@@ -1698,7 +1707,7 @@ where
     futures::future::try_join_all(
         streams
             .into_iter()
-            .map(|stream| check_for_backend_error_info(stream, check)),
+            .map(|stream| check_for_backend_error_info(stream, check, ctx.clone())),
     )
     .await
 }
@@ -1824,7 +1833,7 @@ async fn completions_batch(
         BackendErrorCheck::UntilFirstEvent
     };
     let all_streams = until_client_disconnects(
-        check_completion_batch_streams(all_streams, check),
+        check_completion_batch_streams(all_streams, check, Some(parent_ctx.clone())),
         &parent_ctx,
     )
     .await
@@ -3174,51 +3183,109 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
     None
 }
 
-/// Returns true for events that only carry an annotation tag (e.g. the
-/// `request_id` frame prepended to every stream): no data, no error, and
-/// an `event` field that is *not* the `"error"` marker. Annotations may
-/// still carry a serialized value in `comment` (that is how
-/// `Annotated::from_annotation` builds them), so the comment field is
-/// not part of the check. These frames are stepped over by
-/// `check_for_backend_error` so an immediate backend error in the *next*
-/// slot is still caught instead of slipping through to the fold/parse
-/// path.
-fn is_annotation_frame<T>(e: &Annotated<T>) -> bool {
-    e.data.is_none()
-        && e.error.is_none()
-        && matches!(e.event.as_deref(), Some(tag) if tag != "error")
+/// Evidence of generation. Role, usage and routing metadata can all precede
+/// the first token. An explicit finish is valid even for zero-token answers.
+pub(super) trait BackendResponsePayload {
+    fn has_output(&self) -> bool;
 }
 
-/// Cap on how many leading annotation frames `check_for_backend_error`
-/// will buffer before giving up the inspection. A pathological backend
-/// (or attacker who can influence the engine output) that emits only
-/// annotation frames must not be able to pin unbounded memory per
-/// request. The handful of real annotations a frontend prepends
-/// (currently just `request_id`) fits well under this cap.
-const MAX_LEADING_ANNOTATIONS: usize = 16;
+impl BackendResponsePayload for NvCreateChatCompletionStreamResponse {
+    fn has_output(&self) -> bool {
+        self.inner.choices.iter().any(|choice| {
+            let delta = &choice.delta;
+            choice.finish_reason.is_some()
+                || choice.logprobs.as_ref().is_some_and(|probs| {
+                    probs.content.as_ref().is_some_and(|v| !v.is_empty())
+                        || probs.refusal.as_ref().is_some_and(|v| !v.is_empty())
+                })
+                || match &delta.content {
+                    Some(ChatCompletionMessageContent::Text(text)) => !text.is_empty(),
+                    Some(ChatCompletionMessageContent::Parts(parts)) => !parts.is_empty(),
+                    None => false,
+                }
+                || delta
+                    .reasoning_content
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty())
+                || delta.refusal.as_ref().is_some_and(|s| !s.is_empty())
+                || delta
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+                || delta.function_call.is_some()
+        })
+    }
+}
 
-/// Inspect the first non-annotation event in the stream for a backend error.
-///
-/// `BackendErrorCheck::UntilFirstEvent` awaits stream events indefinitely: the
-/// non-streaming preflight, and the streaming pre-commit when the service is
-/// configured to wait. `BackendErrorCheck::Bounded` races against a
-/// single deadline captured at function entry (streaming pre-commit peek); if
-/// the deadline elapses before a non-annotation event arrives, the buffered
-/// annotations are returned chained with the remaining stream so downstream
-/// sees the original ordering. `BackendErrorCheck::Skip` returns the stream
-/// untouched.
-///
-/// Returns `Err(BackendErrorInfo)` if the first non-annotation event is a backend
-/// error, `Ok(stream)` otherwise.
+impl BackendResponsePayload for NvCreateCompletionResponse {
+    fn has_output(&self) -> bool {
+        self.inner.choices.iter().any(|choice| {
+            choice.finish_reason.is_some()
+                || !choice.text.is_empty()
+                || choice
+                    .logprobs
+                    .as_ref()
+                    .is_some_and(|probs| !probs.tokens.is_empty())
+        })
+    }
+}
+
+impl BackendResponsePayload for NvAudioSpeechResponse {
+    fn has_output(&self) -> bool {
+        // Audio has its own payload and completion validation.
+        true
+    }
+}
+
+fn premature_backend_eof<T>() -> Annotated<T> {
+    Annotated {
+        data: None,
+        id: None,
+        event: Some("error".into()),
+        comment: None,
+        error: Some(
+            DynamoError::builder()
+                .class(ErrorClass::BackendProtocol)
+                .diagnostic("Backend closed its response stream without output or a finish reason")
+                .build(),
+        ),
+    }
+}
+
+/// Bound the number of pre-output frames held while HTTP headers are pending.
+const MAX_LEADING_FRAMES: usize = 16;
+
+/// Inspect leading frames until generation output, a terminal reason or an error.
+/// A bounded peek uses one deadline for the full inspection. If the deadline
+/// expires or the buffer fills, replay all frames and check for premature EOF
+/// in the remaining stream. A skipped peek runs the same EOF check in the body.
 pub(super) async fn check_for_backend_error_info<T>(
     stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
     check: BackendErrorCheck,
+    ctx: Option<Arc<dyn AsyncEngineContext>>,
 ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Annotated<T>> + Send>>, BackendErrorInfo>
 where
-    T: serde::Serialize + Send + 'static,
+    T: BackendResponsePayload + serde::Serialize + Send + 'static,
 {
     use futures::stream::StreamExt;
 
+    // Convert premature EOF into a normal typed error event. Keep this check on
+    // the stream itself: a skipped or expired pre-commit peek hands that same
+    // stream to the SSE writer, which must still report the failure.
+    let stream = async_stream::stream! {
+        futures::pin_mut!(stream);
+        let mut awaiting_backend = true;
+        while let Some(event) = stream.next().await {
+            if awaiting_backend {
+                awaiting_backend = !event.is_error()
+                    && !event.data.as_ref().is_some_and(BackendResponsePayload::has_output);
+            }
+            yield event;
+        }
+        if awaiting_backend && !ctx.as_ref().is_some_and(|ctx| ctx.is_stopped()) {
+            yield premature_backend_eof();
+        }
+    };
     let mut stream = Box::pin(stream);
     // Single deadline captured at entry so the peek window is bounded in total,
     // not per-iteration.
@@ -3241,22 +3308,23 @@ where
         };
 
         let Some(event) = next else {
-            // Backend closed before yielding any non-annotation event; replay
-            // buffered annotations so downstream sees them.
+            // A stopped request has no further output to deliver.
             return Ok(Box::pin(futures::stream::iter(buffered)));
         };
-
-        if is_annotation_frame(&event) && buffered.len() < MAX_LEADING_ANNOTATIONS {
-            buffered.push(event);
-            continue;
-        }
 
         if let Some(backend_error) = extract_backend_error_if_present(&event) {
             return Err(backend_error);
         }
+        if !event
+            .data
+            .as_ref()
+            .is_some_and(BackendResponsePayload::has_output)
+            && buffered.len() < MAX_LEADING_FRAMES
+        {
+            buffered.push(event);
+            continue;
+        }
 
-        // First non-annotation, non-error event — hand back for downstream
-        // consumption with original ordering preserved.
         buffered.push(event);
         return Ok(Box::pin(futures::stream::iter(buffered).chain(stream)));
     }
@@ -3265,11 +3333,12 @@ where
 pub(super) async fn check_for_backend_error<T>(
     stream: impl futures::Stream<Item = Annotated<T>> + Send + 'static,
     check: BackendErrorCheck,
+    ctx: Option<Arc<dyn AsyncEngineContext>>,
 ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Annotated<T>> + Send>>, ErrorResponse>
 where
-    T: serde::Serialize + Send + 'static,
+    T: BackendResponsePayload + serde::Serialize + Send + 'static,
 {
-    check_for_backend_error_info(stream, check)
+    check_for_backend_error_info(stream, check, ctx)
         .await
         .map_err(|error| backend_error_response(error, true))
 }
@@ -3849,7 +3918,11 @@ async fn chat_completions(
         // disconnecting, and on nothing else.
         let stream = custom_tools.stream(stream);
         let stream = until_client_disconnects(
-            check_for_backend_error_info(stream, state.streaming_backend_error_check()),
+            check_for_backend_error_info(
+                stream,
+                state.streaming_backend_error_check(),
+                Some(ctx.clone()),
+            ),
             &ctx,
         )
         .await
@@ -4032,13 +4105,17 @@ async fn chat_completions(
         });
 
         // Check first event for backend errors before aggregating (non-streaming only)
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
-            })?;
+        let stream = check_for_backend_error(
+            stream,
+            BackendErrorCheck::UntilFirstEvent,
+            Some(ctx.clone()),
+        )
+        .await
+        .map_err(|error_response| {
+            tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+            inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+            error_response
+        })?;
 
         let mut response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
@@ -4581,7 +4658,11 @@ async fn responses(
         // chat_completions above. The long backend-inactivity safety net
         // lives in `monitor_for_disconnects`.
         let engine_stream = until_client_disconnects(
-            check_for_backend_error_info(engine_stream, state.streaming_backend_error_check()),
+            check_for_backend_error_info(
+                engine_stream,
+                state.streaming_backend_error_check(),
+                Some(ctx.clone()),
+            ),
             &ctx,
         )
         .await
@@ -4722,13 +4803,17 @@ async fn responses(
         });
 
         // Check first event for backend errors before aggregating (non-streaming only)
-        let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-            .await
-            .map_err(|error_response| {
-                tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
-                error_response
-            })?;
+        let stream = check_for_backend_error(
+            stream,
+            BackendErrorCheck::UntilFirstEvent,
+            Some(ctx.clone()),
+        )
+        .await
+        .map_err(|error_response| {
+            tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+            inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+            error_response
+        })?;
 
         let response =
             NvCreateChatCompletionResponse::from_annotated_stream(stream, parsing_options.clone())
@@ -6000,11 +6085,15 @@ async fn audio_speech(
         err_response
     })?;
 
-    let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
-        .await
-        .inspect_err(|error_response| {
-            inflight.mark_error(extract_error_type_from_response(error_response));
-        })?;
+    let stream = check_for_backend_error(
+        stream,
+        BackendErrorCheck::UntilFirstEvent,
+        Some(ctx.clone()),
+    )
+    .await
+    .inspect_err(|error_response| {
+        inflight.mark_error(extract_error_type_from_response(error_response));
+    })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
     let stream = stream.inspect(move |response| {
@@ -9343,33 +9432,12 @@ mod tests {
 
     #[tokio::test]
     async fn non_streaming_aggregation_late_unavailable_surfaces_as_503() {
-        use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use dynamo_runtime::error::DynamoError;
         use futures::stream;
 
-        let normal_event = Annotated {
-            data: Some(NvCreateChatCompletionStreamResponse {
-                message_boundary: None,
-                inner: CreateChatCompletionStreamResponse {
-                    id: "test-id".to_string(),
-                    choices: vec![],
-                    created: 0,
-                    model: "test-model".to_string(),
-                    system_fingerprint: None,
-                    object: "chat.completion.chunk".to_string(),
-                    service_tier: None,
-                    usage: None,
-                },
-                nvext: None,
-                prompt_logprobs: None,
-                llm_metrics: None,
-                tool_call_completion: Vec::new(),
-            }),
-            id: Some("msg-1".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
+        let mut normal_event =
+            make_stream_response(vec![make_choice_with_reasoning(0, Some("hello"), None)]);
+        normal_event.id = Some("msg-1".into());
         let error_event = Annotated::<NvCreateChatCompletionStreamResponse> {
             data: None,
             id: None,
@@ -9386,6 +9454,7 @@ mod tests {
         let checked = check_for_backend_error(
             stream::iter(vec![normal_event, error_event]),
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await
         .expect("the first normal item must pass preflight");
@@ -9420,7 +9489,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         // Should return an error
         assert!(result.is_err());
@@ -9479,6 +9549,7 @@ mod tests {
             let result = check_for_backend_error(
                 stream::iter(vec![error_event]),
                 BackendErrorCheck::UntilFirstEvent,
+                None,
             )
             .await;
 
@@ -9542,6 +9613,7 @@ mod tests {
             let response = match check_for_backend_error(
                 stream::iter([event]),
                 BackendErrorCheck::UntilFirstEvent,
+                None,
             )
             .await
             {
@@ -9584,6 +9656,7 @@ mod tests {
             let response = match check_for_backend_error(
                 stream::iter(vec![error_event]),
                 BackendErrorCheck::UntilFirstEvent,
+                None,
             )
             .await
             {
@@ -9672,6 +9745,7 @@ mod tests {
         let error_response = match check_for_backend_error(
             stream::iter(vec![error_event]),
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await
         {
@@ -9716,6 +9790,7 @@ mod tests {
                 stream::iter(vec![error_event]),
             ],
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await;
 
@@ -9747,7 +9822,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         // Should return an error with correct status code extracted from JSON
         assert!(result.is_err());
@@ -9780,7 +9856,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         assert!(result.is_err());
         if let Err(error_response) = result {
@@ -9809,7 +9886,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         assert!(result.is_err());
         if let Err(error_response) = result {
@@ -9855,6 +9933,7 @@ mod tests {
             let result = check_for_backend_error(
                 stream::iter(vec![error_event]),
                 BackendErrorCheck::UntilFirstEvent,
+                None,
             )
             .await;
             let Err(response) = result else {
@@ -9892,6 +9971,7 @@ mod tests {
         let result = check_for_backend_error(
             stream::iter(vec![error_event]),
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await;
         let Err(response) = result else {
@@ -9940,7 +10020,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         assert!(result.is_err());
         if let Err(error_response) = result {
@@ -9977,7 +10058,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![annotation, error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         assert!(
             result.is_err(),
@@ -9994,7 +10076,6 @@ mod tests {
     #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // A leading annotation followed by a normal data event must yield
@@ -10004,32 +10085,13 @@ mod tests {
             &"req-123".to_string(),
         )
         .expect("annotation construction should succeed");
-        let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: Some(NvCreateChatCompletionStreamResponse {
-                message_boundary: None,
-                inner: CreateChatCompletionStreamResponse {
-                    id: "test-id".to_string(),
-                    choices: vec![],
-                    created: 0,
-                    model: "test-model".to_string(),
-                    system_fingerprint: None,
-                    object: "chat.completion.chunk".to_string(),
-                    service_tier: None,
-                    usage: None,
-                },
-                nvext: None,
-                prompt_logprobs: None,
-                llm_metrics: None,
-                tool_call_completion: Vec::new(),
-            }),
-            id: Some("msg-1".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
+        let mut normal_event =
+            make_stream_response(vec![make_choice_with_reasoning(0, Some("hello"), None)]);
+        normal_event.id = Some("msg-1".into());
 
         let test_stream = stream::iter(vec![annotation, normal_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         assert!(result.is_ok());
         let mut returned: Vec<_> = result.unwrap().collect().await;
@@ -10060,17 +10122,14 @@ mod tests {
             // Outlast the window, so the check hands the stream over before
             // the first data event arrives.
             tokio::time::sleep(window * 10).await;
-            yield Annotated::<NvCreateChatCompletionStreamResponse> {
-                data: None,
-                id: Some("msg-1".to_string()),
-                event: None,
-                comment: None,
-                error: None,
-            };
+            let mut event = make_stream_response(vec![make_choice_with_reasoning(0, Some("hello"), None)]);
+            event.id = Some("msg-1".into());
+            yield event;
         };
 
         let started = tokio::time::Instant::now();
-        let result = check_for_backend_error(stream, BackendErrorCheck::Bounded(window)).await;
+        let result =
+            check_for_backend_error(stream, BackendErrorCheck::Bounded(window), None).await;
         let waited = started.elapsed();
 
         assert!(
@@ -10092,37 +10151,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // Create a normal data event
-        let normal_event = Annotated::<NvCreateChatCompletionStreamResponse> {
-            data: Some(NvCreateChatCompletionStreamResponse {
-                message_boundary: None,
-                inner: CreateChatCompletionStreamResponse {
-                    id: "test-id".to_string(),
-                    choices: vec![],
-                    created: 0,
-                    model: "test-model".to_string(),
-                    system_fingerprint: None,
-                    object: "chat.completion.chunk".to_string(),
-                    service_tier: None,
-                    usage: None,
-                },
-                nvext: None,
-                prompt_logprobs: None,
-                llm_metrics: None,
-                tool_call_completion: Vec::new(),
-            }),
-            id: Some("msg-1".to_string()),
-            event: None,
-            comment: None,
-            error: None,
-        };
+        let mut normal_event =
+            make_stream_response(vec![make_choice_with_reasoning(0, Some("hello"), None)]);
+        normal_event.id = Some("msg-1".into());
 
         let test_stream = stream::iter(vec![normal_event.clone()]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         // Should return Ok with the stream
         assert!(result.is_ok());
@@ -10136,22 +10174,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_request_does_not_report_premature_backend_eof() {
+        use dynamo_runtime::pipeline::context::Controller;
+        let context: Arc<dyn AsyncEngineContext> = Arc::new(Controller::default());
+        context.stop_generating();
+        let source = futures::stream::empty::<Annotated<NvCreateChatCompletionStreamResponse>>();
+        let stream = check_for_backend_error(source, BackendErrorCheck::Skip, Some(context))
+            .await
+            .unwrap();
+        assert_eq!(stream.count().await, 0);
+    }
+
+    #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
-        use futures::stream::{self, StreamExt};
+        use futures::stream;
 
-        // Create an empty stream
-        let test_stream =
-            stream::iter::<Vec<Annotated<NvCreateChatCompletionStreamResponse>>>(vec![]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        for count in [0, 1, MAX_LEADING_FRAMES + 1] {
+            let annotations = (0..count).map(|_| {
+                Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
+                    "request_id",
+                    &"req",
+                )
+                .unwrap()
+            });
+            let result = check_for_backend_error(
+                stream::iter(annotations),
+                BackendErrorCheck::UntilFirstEvent,
+                None,
+            )
+            .await;
+            match result {
+                Err((status, body)) => {
+                    assert_eq!(status, StatusCode::BAD_GATEWAY);
+                    assert_eq!(body.code, 502);
+                }
+                Ok(mut stream) => {
+                    // Once the bounded annotation buffer fills, inspection continues in the body.
+                    assert!(count > MAX_LEADING_FRAMES);
+                    let mut errors = Vec::new();
+                    while let Some(item) = stream.next().await {
+                        errors.extend(item.error);
+                    }
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0].class(), ErrorClass::BackendProtocol);
+                }
+            }
+        }
+    }
 
-        // Should return Ok with an empty stream
-        assert!(result.is_ok());
-        let mut returned_stream = result.unwrap();
-
-        // Verify stream is empty
-        let first = returned_stream.next().await;
-        assert!(first.is_none());
+    #[tokio::test]
+    async fn post_commit_empty_stream_emits_one_typed_error() {
+        use futures::stream;
+        use std::time::Duration;
+        for check in [
+            BackendErrorCheck::Skip,
+            BackendErrorCheck::Bounded(Duration::from_millis(1)),
+        ] {
+            let annotations = stream::once(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
+                    "request_id",
+                    &"req",
+                )
+                .unwrap()
+            });
+            let output = check_for_backend_error(annotations, check, None)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(output.len(), 2);
+            assert_eq!(output[0].event.as_deref(), Some("request_id"));
+            assert_eq!(
+                output[1].error.as_ref().unwrap().class(),
+                ErrorClass::BackendProtocol
+            );
+        }
     }
 
     #[tokio::test]
@@ -10169,7 +10267,8 @@ mod tests {
         };
 
         let test_stream = stream::iter(vec![error_event]);
-        let result = check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent).await;
+        let result =
+            check_for_backend_error(test_stream, BackendErrorCheck::UntilFirstEvent, None).await;
 
         // Should return an error based on is_backend_error_event logic
         assert!(result.is_err());

@@ -3870,6 +3870,103 @@ async fn test_images_worker_internal_error_maps_to_sanitized_500() {
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn chat_backend_failure_before_output_is_never_an_empty_success() {
+    use http_harness::{HarnessService, MODEL};
+    use scripted_chat_engine::ScriptedChatEngine;
+
+    let role = Annotated::from_data(
+        serde_json::from_value(serde_json::json!({
+            "id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+        }))
+        .unwrap(),
+    );
+    let overload = std::env::var("DYN_HTTP_OVERLOAD_STATUS_CODE")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|n| (200..=999).contains(n))
+        .unwrap_or(529);
+    for (error, code) in [
+        (None, 502),
+        (Some(DynamoErrorType::DeadlineExceeded), 504),
+        (Some(DynamoErrorType::CapacityExhausted), overload),
+        (
+            Some(DynamoErrorType::Backend(
+                dynamo_runtime::error::BackendError::Cancelled,
+            )),
+            499,
+        ),
+    ] {
+        for prefix in [vec![], vec![role.clone()]] {
+            for (streaming, check) in [
+                (false, BackendErrorCheck::Skip),
+                (true, BackendErrorCheck::Skip),
+                (true, BackendErrorCheck::UntilFirstEvent),
+            ] {
+                let engine = match error {
+                    None => ScriptedChatEngine::new([Ok(prefix.clone())]),
+                    Some(class) => ScriptedChatEngine::with_backend_error(
+                        prefix.clone(),
+                        DynamoError::builder().class(class).build(),
+                    ),
+                };
+                let server = HarnessService::start_configured(
+                    Arc::new(engine),
+                    ModelDeploymentCard::with_name_only(MODEL),
+                    Some(check),
+                )
+                .await;
+                let response = server
+                    .client
+                    .post(format!("{}/v1/chat/completions", server.base_url))
+                    .json(&serde_json::json!({
+                        "model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+                        "stream": streaming
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                if streaming && check == BackendErrorCheck::Skip {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = response.text().await.unwrap();
+                    let mut frames = body.lines().filter_map(|s| s.strip_prefix("data: ")).rev();
+                    assert_eq!(frames.next(), Some("[DONE]"), "{body}");
+                    let failure: serde_json::Value =
+                        serde_json::from_str(frames.next().unwrap()).unwrap();
+                    assert_eq!(failure["error"]["code"], code, "{body}");
+                    assert!(frames.all(|s| !s.contains("\"error\"")), "{body}");
+                } else {
+                    assert_eq!(response.status().as_u16(), code);
+                    let failure: serde_json::Value = response.json().await.unwrap();
+                    assert_eq!(failure["code"], code);
+                    assert!(failure["message"].as_str().is_some_and(|s| !s.is_empty()));
+                }
+                server.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_role_without_tokens_requires_a_terminal() {
+    use http_harness::{HarnessService, MODEL};
+    let chunk = |reason: Option<&str>| {
+        Annotated::from_data(serde_json::from_value(serde_json::json!({
+        "id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": reason}]
+    })).unwrap())
+    };
+    let server = HarnessService::start([vec![chunk(None)], vec![chunk(Some("stop"))]]).await;
+    for status in [StatusCode::BAD_GATEWAY, StatusCode::OK] {
+        let response = server.client.post(format!("{}/v1/chat/completions", server.base_url))
+            .json(&serde_json::json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+    server.shutdown().await;
+}
+
 mod zero_top_logprobs {
     //! CPU HTTP regressions for chosen-token logprobs without top alternatives.
     //!

@@ -656,6 +656,13 @@ pub(crate) fn connection_timeout(message: impl Into<String>) -> DynamoError {
     backend(BackendError::ConnectionTimeout, message)
 }
 
+pub(crate) fn generation_failure(class: ErrorType, message: impl Into<String>) -> DynamoError {
+    DynamoError::builder()
+        .class(class)
+        .diagnostic(message)
+        .build()
+}
+
 pub(crate) fn cancelled(message: impl Into<String>) -> DynamoError {
     backend(BackendError::Cancelled, message)
 }
@@ -691,7 +698,18 @@ pub fn stream_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError 
     if dynamo_sidecar_common::is_broken_stream(&status) {
         return dynamo_sidecar_common::stream_status_to_dynamo(rpc, status);
     }
-    status_to_dynamo(rpc, status)
+    // SGLang v0.5.23 sends the same CANCELLED for a single Abort and
+    // abort_all. Both stay terminal until the engine exposes their scope.
+    // Transport loss above and router-detected worker stalls remain retryable.
+    match status.code() {
+        tonic::Code::DeadlineExceeded => {
+            generation_failure(ErrorType::DeadlineExceeded, format!("{rpc}: {status}"))
+        }
+        tonic::Code::ResourceExhausted => {
+            generation_failure(ErrorType::CapacityExhausted, format!("{rpc}: {status}"))
+        }
+        _ => status_to_dynamo(rpc, status),
+    }
 }
 
 #[cfg(test)]
@@ -1177,6 +1195,27 @@ mod tests {
             assert_eq!(error.error_type(), ErrorType::Backend(kind));
             assert!(error.to_string().contains("GetModelInfo: native failure"));
             assert!(error.to_string().contains(&format!("{code:?}")));
+        }
+    }
+
+    #[test]
+    fn generate_status_preserves_terminal_request_failures() {
+        for (status, expected) in [
+            (
+                tonic::Status::deadline_exceeded("chunk timed out"),
+                ErrorType::DeadlineExceeded,
+            ),
+            (
+                tonic::Status::resource_exhausted("channel full"),
+                ErrorType::CapacityExhausted,
+            ),
+            (
+                tonic::Status::cancelled("backend aborted"),
+                ErrorType::Backend(BackendError::Cancelled),
+            ),
+        ] {
+            let error = super::stream_status_to_dynamo("Generate", status);
+            assert_eq!(error.error_type(), expected);
         }
     }
 

@@ -121,7 +121,6 @@ fn object_and_scalar_finish_reasons_preserve_usage_and_user_string() {
         ),
         (json!("length"), FinishReason::Length, None),
         (json!({"type": "length"}), FinishReason::Length, None),
-        (json!({"type": "cancelled"}), FinishReason::Cancelled, None),
     ] {
         let meta = HashMap::from([("finish_reason".to_string(), finish.to_string())]);
         let terminal = terminal_from_meta(&meta, 4, 3, &StopConditions::default()).unwrap();
@@ -138,10 +137,14 @@ fn object_and_scalar_finish_reasons_preserve_usage_and_user_string() {
 #[test]
 fn terminal_errors_preserve_backend_category_and_details() {
     for (status, expected) in [
-        (Some(400), BackendError::InvalidArgument),
-        (Some(499), BackendError::InvalidArgument),
-        (Some(500), BackendError::Unknown),
-        (None, BackendError::Unknown),
+        (Some(400), ErrorType::Backend(BackendError::InvalidArgument)),
+        (Some(408), ErrorType::DeadlineExceeded),
+        (Some(429), ErrorType::CapacityExhausted),
+        (Some(499), ErrorType::Backend(BackendError::Cancelled)),
+        (Some(503), ErrorType::CapacityExhausted),
+        (Some(504), ErrorType::DeadlineExceeded),
+        (Some(500), ErrorType::Backend(BackendError::Unknown)),
+        (None, ErrorType::Backend(BackendError::Unknown)),
     ] {
         for kind in ["abort", "error"] {
             let meta = HashMap::from([(
@@ -153,7 +156,7 @@ fn terminal_errors_preserve_backend_category_and_details() {
                 .to_string(),
             )]);
             let error = terminal_from_meta(&meta, 4, 3, &StopConditions::default()).unwrap_err();
-            assert_eq!(error.error_type(), ErrorType::Backend(expected));
+            assert_eq!(error.error_type(), expected);
             let detail = error.to_string();
             assert!(detail.contains(kind));
             assert!(detail.contains("generation failed"));
@@ -164,6 +167,21 @@ fn terminal_errors_preserve_backend_category_and_details() {
             )));
         }
     }
+    let meta = HashMap::from([(
+        "finish_reason".to_string(),
+        json!({"type": "cancelled"}).to_string(),
+    )]);
+    let cancelled = terminal_from_meta(&meta, 4, 0, &StopConditions::default()).unwrap_err();
+    assert_eq!(
+        cancelled.error_type(),
+        ErrorType::Backend(BackendError::Cancelled)
+    );
+    let cancelled = terminal_failure("abort", &json!({"message": "Aborted"}));
+    assert_eq!(
+        cancelled.error_type(),
+        ErrorType::Backend(BackendError::Cancelled)
+    );
+
     let error = terminal_failure("abort", &json!({}));
     assert!(error.to_string().contains("SGLang generation failed"));
     assert!(error.to_string().contains("err_type=unknown"));

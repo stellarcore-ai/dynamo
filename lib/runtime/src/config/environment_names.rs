@@ -548,6 +548,8 @@ pub mod llm {
     /// request-parse / admission p99 latency to opt in — request-validation
     /// errors within the window surface as HTTP 4xx; anything past the window
     /// stays as an SSE error frame. Setting to `0` also disables the peek.
+    /// Set to `until-first-event` to wait for a backend item or failure
+    /// before committing headers, including during long prefills.
     ///
     /// Read once when the HTTP service is built. A policy supplied through
     /// `HttpServiceConfigBuilder::streaming_backend_error_check` replaces it.

@@ -331,22 +331,21 @@ fn effective_sse_keep_alive(
 /// [`State::streaming_backend_error_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendErrorCheck {
-    /// Commit the status immediately and hand the stream to the client
-    /// untouched. A backend error that arrives afterwards surfaces as an SSE
-    /// error frame behind an HTTP 200.
+    /// Commit the status immediately. Later failures are reported in the stream.
     Skip,
-    /// Wait at most this long for the first non-annotation event. An error
+    /// Wait at most this long for generation output or a backend failure. An error
     /// within the window maps to its HTTP status; once the window elapses the
     /// stream is handed over as with `Skip`.
     Bounded(Duration),
-    /// Wait for the first non-annotation event however long it takes, so a
-    /// backend error before the first item always maps to its HTTP status.
+    /// Wait without a time limit for output, a finish reason, or an error.
+    /// The preflight still hands the stream over if its metadata buffer fills.
     UntilFirstEvent,
 }
 
 impl BackendErrorCheck {
     /// Policy from `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS`: unset or `0` is `Skip`;
-    /// any other value is `Bounded` for that many milliseconds. A value that
+    /// `until-first-event` waits for a backend item, and a positive integer
+    /// is `Bounded` for that many milliseconds. A value that
     /// cannot be read is `Skip` and warns, so a typo does not silently disable
     /// the peek someone meant to turn on.
     fn from_env() -> Self {
@@ -366,6 +365,10 @@ impl BackendErrorCheck {
                 return Self::Skip;
             }
         };
+
+        if value == "until-first-event" {
+            return Self::UntilFirstEvent;
+        }
 
         match value.parse::<u64>() {
             Ok(0) => Self::Skip,
@@ -4010,6 +4013,10 @@ mod tests {
         assert_eq!(
             BackendErrorCheck::parse(Ok("0".to_string())),
             BackendErrorCheck::Skip
+        );
+        assert_eq!(
+            BackendErrorCheck::parse(Ok("until-first-event".to_string())),
+            BackendErrorCheck::UntilFirstEvent
         );
         assert_eq!(
             BackendErrorCheck::parse(Ok("invalid".to_string())),

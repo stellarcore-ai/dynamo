@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 
 use dynamo_backend_common::{
-    DisaggregationMode, DynamoError, LLMEngineOutput, LLMEngineOutputExt, MultimodalData,
-    PreprocessedRequest, PromptTokensDetails, StopConditions, StopReason, TopLogprob, usage,
+    DisaggregationMode, DynamoError, ErrorType, LLMEngineOutput, LLMEngineOutputExt,
+    MultimodalData, PreprocessedRequest, PromptTokensDetails, StopConditions, StopReason,
+    TopLogprob, usage,
 };
 use serde_json::{Map, Value};
 
@@ -547,8 +548,7 @@ pub(crate) fn terminal_from_meta(
     let mut output = match finish_type {
         "stop" => LLMEngineOutput::stop(),
         "length" => LLMEngineOutput::length(),
-        "cancelled" => LLMEngineOutput::cancelled(),
-        "abort" | "error" => return Err(terminal_failure(finish_type, &finish)),
+        "abort" | "error" | "cancelled" => return Err(terminal_failure(finish_type, &finish)),
         other => {
             return Err(client::protocol_error(format!(
                 "SGLang returned unsupported finish_reason type `{other}`"
@@ -599,10 +599,15 @@ pub(crate) fn terminal_failure(finish_type: &str, finish: &Value) -> DynamoError
             .unwrap_or_else(|| "unknown".to_string()),
         err_type.unwrap_or("unknown")
     );
-    if matches!(status_code, Some(400..=499)) {
-        client::invalid_arg(detail)
-    } else {
-        client::protocol_error(detail)
+    match status_code {
+        Some(408 | 504) => client::generation_failure(ErrorType::DeadlineExceeded, detail),
+        Some(429 | 503) => client::generation_failure(ErrorType::CapacityExhausted, detail),
+        Some(499) => client::cancelled(detail),
+        Some(400..=499) => client::invalid_arg(detail),
+        _ if finish_type == "cancelled" || (finish_type == "abort" && message == "Aborted") => {
+            client::cancelled(detail)
+        }
+        _ => client::protocol_error(detail),
     }
 }
 

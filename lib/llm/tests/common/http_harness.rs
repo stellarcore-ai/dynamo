@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use dynamo_llm::http::service::{Metrics, service_v2::HttpService};
+use dynamo_llm::http::service::{
+    Metrics,
+    service_v2::{BackendErrorCheck, HttpService},
+};
 use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_llm::protocols::{Annotated, codec::create_message_stream};
@@ -78,19 +81,31 @@ impl HarnessService {
         engine: Arc<ScriptedChatEngine>,
         card: ModelDeploymentCard,
     ) -> Self {
+        Self::start_configured(engine, card, None).await
+    }
+
+    pub async fn start_configured(
+        engine: Arc<ScriptedChatEngine>,
+        card: ModelDeploymentCard,
+        check: Option<BackendErrorCheck>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("failed to build harness HTTP client");
         let (listener, port) = bind_random_port().await;
-        let service = HttpService::builder()
+        let mut builder = HttpService::builder()
             .port(port)
             .host("127.0.0.1")
             .enable_chat_endpoints(true)
             .enable_cmpl_endpoints(true)
             .enable_responses_endpoints(true)
-            .enable_anthropic_endpoints(true)
+            .enable_anthropic_endpoints(true);
+        if let Some(check) = check {
+            builder = builder.streaming_backend_error_check(check);
+        }
+        let service = builder
             .build()
             .expect("failed to build harness HTTP service");
 

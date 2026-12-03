@@ -811,6 +811,7 @@ async fn anthropic_messages(
             super::openai::check_for_backend_error_info(
                 engine_stream,
                 state.streaming_backend_error_check(),
+                Some(ctx.clone()),
             ),
             &ctx,
         )
@@ -962,14 +963,15 @@ async fn anthropic_messages(
 
         // Check first event for backend errors using the openai helper
         let check = BackendErrorCheck::UntilFirstEvent;
-        let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
-            .await
-            .map_err(|error_response| {
-                inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                    &error_response,
-                ));
-                anthropic_backend_error_response(error_response)
-            })?;
+        let stream_with_check =
+            super::openai::check_for_backend_error(engine_stream, check, Some(ctx.clone()))
+                .await
+                .map_err(|error_response| {
+                    inflight_guard.mark_error(super::openai::extract_error_type_from_response(
+                        &error_response,
+                    ));
+                    anthropic_backend_error_response(error_response)
+                })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = stream_with_check.inspect(move |response| {
@@ -1596,6 +1598,7 @@ mod tests {
         let response = match super::super::openai::check_for_backend_error(
             futures::stream::iter([event]),
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await
         {
@@ -1635,6 +1638,7 @@ mod tests {
         let response = match super::super::openai::check_for_backend_error(
             futures::stream::iter([event]),
             BackendErrorCheck::UntilFirstEvent,
+            None,
         )
         .await
         {

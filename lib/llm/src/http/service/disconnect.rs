@@ -399,7 +399,9 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
         ),
     };
     let message = error.public_message().unwrap_or(message);
-    let error_type = if status == crate::http::service::error::overload_status_code() {
+    let error_type = if status != StatusCode::TOO_MANY_REQUESTS
+        && status == crate::http::service::error::overload_status_code()
+    {
         "service_unavailable"
     } else {
         match status {
@@ -767,6 +769,16 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                         "backend stream inactivity timeout; killing engine context to release inflight gauge"
                     );
                     context.kill();
+                    if matches!(inflight_guard.endpoint(), super::metrics::Endpoint::ChatCompletions | super::metrics::Endpoint::Completions) {
+                        let error = DynamoError::builder().class(ErrorClass::DeadlineExceeded).build();
+                        if let Some(signal) = &error_signal {
+                            signal.mark_terminal_event_emitted();
+                        }
+                        yield Event::default().data(openai_semantic_stream_error(&error).1);
+                        if emit_done_sentinel {
+                            yield Event::default().data("[DONE]");
+                        }
+                    }
                     break;
                 }
             }
@@ -1107,7 +1119,14 @@ mod tests {
             .await
             .expect("stopped source must still time out when inactive");
 
-        assert!(body.is_empty(), "timeout must not emit a success sentinel");
+        let frames: Vec<_> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.len(), 2);
+        let error: serde_json::Value = serde_json::from_str(frames[0]).unwrap();
+        assert_eq!(error["error"]["code"], 504);
+        assert_eq!(frames[1], "[DONE]");
         assert_eq!(started.elapsed(), Duration::from_secs(2));
         assert!(context.is_killed());
         assert_eq!(metrics.get_inflight_count(model), 0);
@@ -1328,7 +1347,14 @@ mod tests {
         let (_, body) = openai_semantic_stream_error(&error);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(body["error"]["type"], "service_unavailable");
+        let expected_type = if crate::http::service::error::overload_status_code()
+            == StatusCode::TOO_MANY_REQUESTS
+        {
+            "rate_limit_error"
+        } else {
+            "service_unavailable"
+        };
+        assert_eq!(body["error"]["type"], expected_type);
         assert_eq!(
             body["error"]["code"],
             crate::http::service::error::overload_status_code().as_u16()
@@ -1635,7 +1661,9 @@ mod tests {
         assert!(!tracked_context.is_killed());
 
         tokio::time::advance(Duration::from_secs(8)).await;
-        assert!(next.await.is_none());
+        assert!(next.await.unwrap().is_ok()); // timeout error
+        assert!(monitored.next().await.unwrap().is_ok()); // [DONE]
+        assert!(monitored.next().await.is_none());
         assert!(tracked_context.is_killed());
         assert_eq!(metrics.get_inflight_count(model), 0);
     }
