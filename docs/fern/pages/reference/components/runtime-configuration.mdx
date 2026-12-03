@@ -368,11 +368,17 @@ For image edits, these limits apply alongside the
   (including overload and disconnection) neither increment nor clear it. Transport faults can
   still trigger their own immediate inhibition.
   The request that reaches the threshold receives 504. Discovery reconciliation makes the worker
-  eligible for a single recovery request. While that request is in flight, normal routing skips
-  the worker and explicit KV dispatch to it returns 503. With no eligible worker, new inference
-  requests return 503. A successful response reopens routing. On failure or cancellation, the
-  next reconciliation allows one more probe. Recovery is local to each routing client. Removal
-  from discovery discards the worker's recovery state.
+  eligible for a single recovery request. Until its first non-error data item, normal routing skips
+  the worker. Explicit KV dispatch to it returns a migratable worker-unavailable error, so a
+  request with migration enabled can retry another worker. With no eligible worker, requests
+  return 503. A prefill bootstrap announcement alone does not establish engine progress.
+  The first engine output reopens routing immediately with the streak one below the
+  threshold. Another deadline before a successful completion inhibits the worker again.
+  On probe failure, drop, or expiry the next reconciliation allows one new attempt. The
+  exclusive routing lease runs from dispatch until the first data item and uses
+  `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` when positive, otherwise 300 seconds. Expiry only
+  releases the routing lease: normal request timeouts govern work already sent to the engine.
+  Recovery is local to each routing client. Removal from discovery discards its recovery state.
   `DYN_RUNTIME_INHIBITED_DURATION_SECS=0` disables local inhibition, including this detector.
 </ParamField>
 

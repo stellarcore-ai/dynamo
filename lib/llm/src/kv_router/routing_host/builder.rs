@@ -31,7 +31,7 @@ use crate::{
     kv_router::{KvRouter, RoutingLoadContext, metrics::RouterRequestMetrics},
     lora::{LoadEstimator, LoraFilter},
     preprocessor::PreprocessedRequest,
-    protocols::common::llm_backend::LLMEngineOutput,
+    protocols::common::llm_backend::{FinishReason, LLMEngineOutput},
     session_affinity::AffinityCoordinator,
 };
 
@@ -156,9 +156,55 @@ impl RoutingHostBuilder {
                 ..crate::kv_router::plugins::push_router_options()
             },
         )
-        .await?;
+        .await?
+        .with_response_data_classifier(has_engine_output);
         assemble(inner, inputs, affinity)
     }
+}
+
+// A prefill sidecar announces the bootstrap address as a data frame as soon
+// as Generate opens, before the engine has run. Only engine output proves progress.
+fn has_engine_output(item: &Annotated<LLMEngineOutput>) -> bool {
+    !item.is_event()
+        && item
+            .data
+            .as_ref()
+            .is_some_and(|out| match out.finish_reason {
+                Some(FinishReason::Cancelled | FinishReason::Error(_)) => false,
+                Some(_) => true,
+                None => {
+                    !out.token_ids.is_empty()
+                        || out.text.as_ref().is_some_and(|s| !s.is_empty())
+                        || out.tokens.as_ref().is_some_and(|tokens| !tokens.is_empty())
+                        || out
+                            .content_parts
+                            .as_ref()
+                            .is_some_and(|parts| !parts.is_empty())
+                        || out.engine_data.is_some()
+                }
+            })
+}
+
+#[cfg(test)]
+#[test]
+fn bootstrap_and_failed_terminals_do_not_reopen_a_recovering_worker() {
+    for output in [
+        LLMEngineOutput {
+            disaggregated_params: Some(serde_json::json!({"bootstrap_room": 1})),
+            ..Default::default()
+        },
+        LLMEngineOutput::cancelled(),
+        LLMEngineOutput::error("bootstrap failed".to_owned()),
+    ] {
+        assert!(!has_engine_output(&Annotated::from_data(output)));
+    }
+    assert!(has_engine_output(&Annotated::from_data(LLMEngineOutput {
+        token_ids: vec![1],
+        ..Default::default()
+    })));
+    assert!(has_engine_output(&Annotated::from_data(
+        LLMEngineOutput::length()
+    )));
 }
 
 /// The policy a host runs and what it needs, checked against the routing mode

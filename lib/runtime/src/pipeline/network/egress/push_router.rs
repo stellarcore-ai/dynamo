@@ -267,6 +267,7 @@ where
     /// Cached response inactivity timeout. Read once at construction from
     /// [`environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`](crate::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS) to avoid a syscall per request.
     response_timeout: Option<std::time::Duration>,
+    response_carries_data: fn(&U) -> bool,
 
     /// Cached bound on the wait for a worker's response stream after the worker
     /// ACKs a unary request. Read once at construction from
@@ -830,12 +831,19 @@ where
             selectors,
             fault_detection_enabled: fault_detection,
             response_timeout: response_inactivity_timeout(),
+            response_carries_data: U::carries_response_data,
             establish_timeout: response_stream_establish_timeout(),
             occupancy_state,
             multimodal_cache_indexer,
             multimodal_cache_key_extractor,
             _phantom: PhantomData,
         })
+    }
+
+    /// Identify engine output when the wire protocol also carries handshakes in data frames.
+    pub fn with_response_data_classifier(mut self, classify: fn(&U) -> bool) -> Self {
+        self.response_carries_data = classify;
+        self
     }
 
     /// `ResourceExhausted` when workers are routable but all overloaded;
@@ -1914,7 +1922,11 @@ where
             return Ok(None);
         }
         self.client
-            .begin_deadline_probe(instance_id)
+            .begin_deadline_probe(
+                instance_id,
+                self.response_timeout
+                    .unwrap_or(std::time::Duration::from_secs(300)),
+            )
             .inspect_err(|err| record_route_error(span, err.as_ref()))
     }
 
@@ -1983,14 +1995,14 @@ where
         let client = self.client.clone();
         let client_for_timeout = self.client.clone();
         let response_ctx = engine_ctx.clone();
+        let carries_data = self.response_carries_data;
         let stream = async_stream::stream! {
-            let _probe = probe;
+            let mut probe = probe;
             let mut stream = stream;
             let mut outcome = WorkerResponseCompletion {
                 client, id: instance_id, context: response_ctx, saw_data: false, failed: false, eof: false,
             };
             while let Some(item) = stream.next().await {
-                outcome.saw_data |= item.carries_response_data();
                 if let Some(err) = item.err() {
                     if !outcome.failed && find_worker_error(&err, DynamoError::is_request_deadline).is_some() {
                         outcome.client.record_request_deadline(instance_id);
@@ -1998,6 +2010,12 @@ where
                         outcome.client.report_instance_down(instance_id);
                     }
                     outcome.failed = true;
+                    drop(probe.take());
+                } else if !outcome.failed && !outcome.saw_data && carries_data(&item) {
+                    outcome.saw_data = true;
+                    if let Some(permit) = probe.take() {
+                        outcome.client.record_probe_data(instance_id, &permit);
+                    }
                 }
                 yield item;
             }
@@ -4050,7 +4068,7 @@ mod tests {
                 Ok(stream) => probes.push(stream),
                 Err(error) => assert!(match_error_chain(
                     error.as_ref(),
-                    &[ErrorType::Unavailable],
+                    &[ErrorType::WorkerUnavailable],
                     &[]
                 )),
             }
@@ -4075,8 +4093,11 @@ mod tests {
             .dispatch_kv_admitted(SingleIn::new(1), id)
             .await
             .unwrap();
-        while probe.next().await.is_some() {}
-        assert!(client.instance_ids_avail().contains(&id));
+        assert!(probe.next().await.unwrap().err().is_none());
+        assert!(
+            client.instance_ids_avail().contains(&id),
+            "first data must reopen routing before EOF"
+        );
         assert!(
             router
                 .dispatch_kv_admitted(SingleIn::new(2), id)
@@ -4084,6 +4105,12 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(dispatch.unary.lock().unwrap().len(), 3);
+        client.record_request_deadline(id);
+        assert!(
+            client.instance_ids_avail().is_empty(),
+            "one deadline during provisional recovery must inhibit again"
+        );
+        assert!(probe.next().await.is_none());
         rt.shutdown();
     }
 

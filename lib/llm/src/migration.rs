@@ -1338,9 +1338,10 @@ mod tests {
             /// Stop only the attempt context, as a parent does before stopping itself
             stop_attempt_only: bool,
         },
-        /// One addressed worker rejects admission, then a replacement succeeds.
-        WorkerOverloadSequence {
+        /// Addressed workers refuse dispatch, then a replacement succeeds.
+        WorkerRefusalSequence {
             worker_ids: Vec<u64>,
+            error_type: ErrorType,
         },
         /// Succeeds initially, fails mid-stream with specific error, then succeeds on retry
         MidStreamFail {
@@ -1538,7 +1539,10 @@ mod tests {
                         Arc::new(Controller::new(self.context_id.clone())),
                     ))
                 }
-                MockBehavior::WorkerOverloadSequence { worker_ids } => {
+                MockBehavior::WorkerRefusalSequence {
+                    worker_ids,
+                    error_type,
+                } => {
                     let excluded = preprocessed_request
                         .migration_state
                         .as_ref()
@@ -1551,8 +1555,8 @@ mod tests {
                     );
                     if let Some(&worker_id) = worker_ids.get(call_num as usize) {
                         let error = DynamoError::builder()
-                            .error_type(ErrorType::WorkerOverloaded)
-                            .message("selected worker is overloaded")
+                            .error_type(*error_type)
+                            .message("selected worker refused dispatch")
                             .build();
                         preprocessed_request
                             .migration_state
@@ -2020,27 +2024,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_overload_excludes_the_rejected_worker_on_retry() {
-        let context_id = uuid::Uuid::new_v4().to_string();
-        let mock_engine = Arc::new(MockEngine::new(
-            MockBehavior::WorkerOverloadSequence {
-                worker_ids: vec![7, 8],
-            },
-            1,
-            100,
-            context_id.clone(),
-        ));
-        let calls = mock_engine.call_count.clone();
-        let request =
-            Context::with_id_and_metadata(create_mock_request(1), context_id, BTreeMap::new());
+    async fn worker_refusal_excludes_the_rejected_worker_on_retry() {
+        for error_type in [ErrorType::WorkerOverloaded, ErrorType::WorkerUnavailable] {
+            let context_id = uuid::Uuid::new_v4().to_string();
+            let mock_engine = Arc::new(MockEngine::new(
+                MockBehavior::WorkerRefusalSequence {
+                    error_type,
+                    worker_ids: vec![7, 8],
+                },
+                1,
+                100,
+                context_id.clone(),
+            ));
+            let calls = mock_engine.call_count.clone();
+            let request =
+                Context::with_id_and_metadata(create_mock_request(1), context_id, BTreeMap::new());
 
-        let migration = Migration::new(2, None, TEST_MODEL.to_string(), Arc::new(Metrics::new()));
-        let mut stream = migration.generate(request, mock_engine).await.unwrap();
-        let responses = stream.by_ref().collect::<Vec<_>>().await;
+            let migration =
+                Migration::new(2, None, TEST_MODEL.to_string(), Arc::new(Metrics::new()));
+            let mut stream = migration.generate(request, mock_engine).await.unwrap();
+            let responses = stream.by_ref().collect::<Vec<_>>().await;
 
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(responses.len(), 1);
-        assert!(responses[0].error.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(responses.len(), 1);
+            assert!(responses[0].error.is_none());
+        }
     }
 
     /// Test case 2: New request migration

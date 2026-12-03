@@ -365,7 +365,11 @@ enum DeadlineState {
     Inhibited,
     ReadyToProbe,
     // The dispatch future, then the returned stream, owns the strong reference.
-    Probing(Weak<()>),
+    Probing {
+        permit: Weak<()>,
+        started: Instant,
+        max_wait: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -477,7 +481,7 @@ impl RoutingInstancesState {
         );
     }
 
-    fn begin_deadline_probe(&self, id: u64) -> Result<Option<Arc<()>>> {
+    fn begin_deadline_probe(&self, id: u64, max_wait: Duration) -> Result<Option<Arc<()>>> {
         if !self.recovery_pending.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -489,13 +493,17 @@ impl RoutingInstancesState {
                     DeadlineState::Counting(_) => None,
                     DeadlineState::ReadyToProbe if current.routable_id_set.contains(&id) => {
                         let permit = Arc::new(());
-                        *state = DeadlineState::Probing(Arc::downgrade(&permit));
+                        *state = DeadlineState::Probing {
+                            permit: Arc::downgrade(&permit),
+                            started: Instant::now(),
+                            max_wait,
+                        };
                         result = Ok(Some(permit));
                         Some(current.report_instance_down(id))
                     }
                     _ => {
                         result = Err(crate::error::DynamoError::builder()
-                            .class(crate::error::ErrorClass::Unavailable)
+                            .error_type(crate::error::ErrorType::WorkerUnavailable)
                             .message("Worker is recovering from repeated request deadlines")
                             .build()
                             .into());
@@ -508,10 +516,32 @@ impl RoutingInstancesState {
         result
     }
 
+    fn record_probe_data(&self, id: u64, permit: &Arc<()>, threshold: u32) {
+        self.update(
+            |current, streaks| {
+                let state = streaks.get_mut(&id)?;
+                // A delayed frame cannot complete a newer worker's probe.
+                let DeadlineState::Probing { permit: active, .. } = state else {
+                    return None;
+                };
+                if !active.ptr_eq(&Arc::downgrade(permit)) {
+                    return None;
+                }
+                *state = DeadlineState::Counting(threshold.saturating_sub(1));
+                let mut ids = current.routable_ids.clone();
+                ids.push(id);
+                Some(current.with_routable_ids(ids))
+            },
+            true,
+        );
+    }
+
     fn record_success(&self, id: u64) {
         self.update(
             |current, streaks| match streaks.remove(&id)? {
-                DeadlineState::Probing(_) if current.discovered_ids.binary_search(&id).is_ok() => {
+                DeadlineState::Probing { .. }
+                    if current.discovered_ids.binary_search(&id).is_ok() =>
+                {
                     let mut ids = current.routable_ids.clone();
                     ids.push(id);
                     Some(current.with_routable_ids(ids))
@@ -613,7 +643,7 @@ impl RoutingInstancesState {
         self.update(
             move |current, streaks| {
                 let next = current.reconcile_discovered(discovered_ids);
-                // A live probe stays hidden across ticks. A failed or dropped probe
+                // An unexpired live probe stays hidden across ticks. A failed or dropped probe
                 // becomes eligible for exactly one new attempt at the next tick.
                 streaks.retain(|id, state| {
                     if next.discovered_ids.binary_search(id).is_err() {
@@ -621,7 +651,11 @@ impl RoutingInstancesState {
                     }
                     match state {
                         DeadlineState::Counting(_) => {}
-                        DeadlineState::Probing(probe) if probe.strong_count() != 0 => {}
+                        DeadlineState::Probing {
+                            permit,
+                            started,
+                            max_wait,
+                        } if permit.strong_count() != 0 && started.elapsed() < *max_wait => {}
                         _ => *state = DeadlineState::ReadyToProbe,
                     }
                     true
@@ -634,13 +668,15 @@ impl RoutingInstancesState {
                 );
                 if streaks
                     .values()
-                    .any(|s| matches!(s, DeadlineState::Probing(_)))
+                    .any(|s| matches!(s, DeadlineState::Probing { .. }))
                 {
                     let ids = next
                         .routable_ids
                         .iter()
                         .copied()
-                        .filter(|id| !matches!(streaks.get(id), Some(DeadlineState::Probing(_))))
+                        .filter(|id| {
+                            !matches!(streaks.get(id), Some(DeadlineState::Probing { .. }))
+                        })
                         .collect();
                     Some(next.with_routable_ids(ids))
                 } else {
@@ -969,11 +1005,20 @@ impl Client {
         }
     }
 
-    pub(crate) fn begin_deadline_probe(&self, id: u64) -> Result<Option<Arc<()>>> {
+    pub(crate) fn begin_deadline_probe(
+        &self,
+        id: u64,
+        max_wait: Duration,
+    ) -> Result<Option<Arc<()>>> {
         if self.reconcile_interval.is_zero() || *WORKER_DEADLINE_THRESHOLD == 0 {
             return Ok(None);
         }
-        self.routing_instances.begin_deadline_probe(id)
+        self.routing_instances.begin_deadline_probe(id, max_wait)
+    }
+
+    pub(crate) fn record_probe_data(&self, id: u64, permit: &Arc<()>) {
+        self.routing_instances
+            .record_probe_data(id, permit, *WORKER_DEADLINE_THRESHOLD);
     }
 
     pub(crate) fn record_request_deadline(&self, instance_id: u64) {
@@ -1809,6 +1854,37 @@ mod tests {
             state.record_deadline(1, disabled);
         }
         assert_eq!(state.routable_ids(), vec![1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_probe_expires_without_reopening_on_stale_data() {
+        let (state, _watcher) = RoutingInstancesState::new(vec![1, 2]);
+        let limit = Duration::from_secs(30);
+        state.record_deadline(1, 1);
+        state.reconcile_discovered(vec![1, 2]);
+        let held = state.begin_deadline_probe(1, limit).unwrap().unwrap();
+        tokio::time::advance(limit - Duration::from_secs(1)).await;
+        state.reconcile_discovered(vec![1, 2]);
+        assert_eq!(state.routable_ids(), vec![2]);
+        let rejection = state.begin_deadline_probe(1, limit).unwrap_err();
+        assert_eq!(
+            rejection
+                .downcast_ref::<crate::error::DynamoError>()
+                .unwrap()
+                .reason()
+                .as_str(),
+            "backend.worker_unavailable"
+        );
+        assert!(state.begin_deadline_probe(2, limit).unwrap().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        state.reconcile_discovered(vec![1, 2]);
+        let current = state.begin_deadline_probe(1, limit).unwrap().unwrap();
+        state.record_probe_data(1, &held, 3);
+        assert_eq!(state.routable_ids(), vec![2]);
+        state.record_probe_data(1, &current, 3);
+        assert_eq!(state.routable_ids(), vec![1, 2]);
+        state.record_deadline(1, 3);
+        assert_eq!(state.routable_ids(), vec![2]);
     }
 
     #[test]
