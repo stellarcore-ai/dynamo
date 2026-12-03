@@ -4001,6 +4001,69 @@ async fn retry_after_is_sent_for_rate_limits_and_capacity_but_not_an_outage() {
 }
 
 #[tokio::test]
+async fn chat_last_worker_loss_then_return_and_expiry() {
+    use http_harness::{HarnessService, MODEL};
+    let terminal = || {
+        Annotated::from_data(
+            serde_json::from_value(serde_json::json!({
+                "id":"chat", "object":"chat.completion.chunk", "created":1, "model":MODEL,
+                "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]
+            }))
+            .unwrap(),
+        )
+    };
+    let server = HarnessService::start([vec![terminal()], vec![terminal()]]).await;
+    let manager = server.state.manager();
+    let chat = async |name: &str| {
+        server
+            .client
+            .post(format!("{}/v1/chat/completions", server.base_url))
+            .json(&serde_json::json!({"model":name,"messages":[{"role":"user","content":"hello"}]}))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(chat(MODEL).await.status(), StatusCode::OK);
+    let key = format!("__local_chat_{MODEL}");
+    let worker = manager.remove_worker_set(MODEL, &key).unwrap();
+    let unavailable = chat(MODEL).await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!unavailable.headers().contains_key("retry-after"));
+    assert_eq!(
+        unavailable.json::<serde_json::Value>().await.unwrap()["type"],
+        "model_temporarily_unavailable"
+    );
+    assert_eq!(
+        chat("never-registered").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let list: serde_json::Value = server
+        .client
+        .get(format!("{}/v1/models", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == MODEL)
+    );
+    assert!(manager.add_worker_set_arc(MODEL, &key, worker));
+    assert_eq!(chat(MODEL).await.status(), StatusCode::OK);
+    manager.remove_worker_set(MODEL, &key).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(121)).await;
+    tokio::time::resume();
+    assert_eq!(chat(MODEL).await.status(), StatusCode::NOT_FOUND);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn chat_role_without_tokens_requires_a_terminal() {
     use http_harness::{HarnessService, MODEL};
     let chunk = |reason: Option<&str>| {

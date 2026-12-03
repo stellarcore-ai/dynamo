@@ -390,9 +390,8 @@ pub(super) fn metric_error_type_for_class(class: dynamo_runtime::error::ErrorCla
         ErrorClass::Unavailable => ErrorType::Unavailable,
         ErrorClass::Cancelled => ErrorType::Cancelled,
         ErrorClass::NotImplemented => ErrorType::NotImplemented,
-        ErrorClass::BackendProtocol | ErrorClass::DeadlineExceeded | ErrorClass::Internal => {
-            ErrorType::Internal
-        }
+        ErrorClass::DeadlineExceeded => ErrorType::ResponseTimeout,
+        ErrorClass::BackendProtocol | ErrorClass::Internal => ErrorType::Internal,
         _ => ErrorType::Internal,
     }
 }
@@ -673,6 +672,20 @@ impl ErrorMessage {
                 metric_error_type: Some(ErrorType::Unavailable),
             },
         )
+    }
+
+    pub(super) fn departed_model(model: &str) -> ErrorResponse {
+        let (status, mut error) = Self::service_unavailable_with_body(format!(
+            "Model `{model}` is temporarily unavailable after its workers left. Please retry shortly."
+        ));
+        error.error_type = Self::DEPARTED_MODEL_TYPE.to_owned();
+        (status, error)
+    }
+
+    pub(super) const DEPARTED_MODEL_TYPE: &'static str = "model_temporarily_unavailable";
+
+    pub(super) fn is_departed_model(&self) -> bool {
+        self.error_type == Self::DEPARTED_MODEL_TYPE
     }
 
     /// Client Closed Request — nginx's 499 convention, which
@@ -3807,11 +3820,14 @@ async fn chat_completions(
     // Selected once: the Beam request normalization below reads this engine's parsing
     // options and dispatch uses this same engine, so the two cannot disagree on the
     // worker set when one served name fronts Beam and non-Beam pools.
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
+    let (engine, parsing_options) = ready_model(&state, &model)
+        .and_then(|selected| selected.ok_or_else(ErrorMessage::model_not_found))
+        .and_then(|selected| {
+            selected
+                .get_chat_engine_with_parsing()
+                .map_err(|e| ErrorMessage::from_model_error(&e))
+        })
+        .map_err(|err_response| {
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -4592,11 +4608,14 @@ async fn responses(
 
     tracing::trace!("Getting chat completions engine for model: {}", model);
 
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
+    let (engine, parsing_options) = ready_model(&state, &model)
+        .and_then(|selected| selected.ok_or_else(ErrorMessage::model_not_found))
+        .and_then(|selected| {
+            selected
+                .get_chat_engine_with_parsing()
+                .map_err(|e| ErrorMessage::from_model_error(&e))
+        })
+        .map_err(|err_response| {
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -5001,20 +5020,29 @@ pub(crate) fn model_not_ready_message(model_name: &str) -> String {
 /// namespace.
 ///
 /// Returns `503 Service Unavailable` with a structured body when the model
-/// isn't ready to serve. Models absent from the committed catalog, including
-/// discovered models still being built, fall through here; the per-handler
-/// engine lookup later in the request path returns a 404 instead.
+/// isn't ready or recently lost all workers. Unknown names fall through so each
+/// handler can produce its normal not-found response.
 pub(crate) fn check_model_serving_ready(
     state: &Arc<service_v2::State>,
     model_name: &str,
 ) -> Result<(), ErrorResponse> {
-    let Some(model) = state.manager().get_committed_model(model_name) else {
-        // Not committed — let the per-endpoint engine accessor produce the
-        // canonical 404. The readiness gate has nothing to say.
-        return Ok(());
+    ready_model(state, model_name).map(|_| ())
+}
+
+/// Select the model and check its readiness in the same committed snapshot.
+pub(super) fn ready_model(
+    state: &Arc<service_v2::State>,
+    model_name: &str,
+) -> Result<Option<Arc<crate::discovery::Model>>, ErrorResponse> {
+    let model = match state.manager().serving_model(model_name) {
+        Ok(model) => model,
+        Err(crate::discovery::ModelManagerError::ModelUnavailable(_)) => {
+            return Err(ErrorMessage::departed_model(model_name));
+        }
+        Err(_) => return Ok(None),
     };
     if model.has_ready_workers() {
-        return Ok(());
+        return Ok(Some(model));
     }
     Err(ErrorMessage::service_unavailable_with_body(
         model_not_ready_message(model_name),
@@ -7863,7 +7891,7 @@ mod tests {
             assert_eq!(response.1.code, StatusCode::GATEWAY_TIMEOUT.as_u16());
             assert_eq!(
                 extract_error_type_from_response(&response),
-                ErrorType::Internal,
+                ErrorType::ResponseTimeout,
                 "{error_type:?}",
             );
             assert_eq!(
@@ -8442,7 +8470,7 @@ mod tests {
                 ErrorClass::DeadlineExceeded,
                 StatusCode::GATEWAY_TIMEOUT,
                 "Request deadline exceeded",
-                ErrorType::Internal,
+                ErrorType::ResponseTimeout,
             ),
             (
                 ErrorClass::Internal,
@@ -9761,7 +9789,7 @@ mod tests {
             assert_eq!(response.1.code, StatusCode::GATEWAY_TIMEOUT.as_u16());
             assert_eq!(
                 extract_error_type_from_response(&response),
-                ErrorType::Internal,
+                ErrorType::ResponseTimeout,
                 "{error_type:?}",
             );
             assert_eq!(
@@ -9777,6 +9805,10 @@ mod tests {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 
         for (kind, expected) in [
+            (
+                DynamoErrorType::DeadlineExceeded,
+                ErrorType::ResponseTimeout,
+            ),
             (DynamoErrorType::ResponseTimeout, ErrorType::ResponseTimeout),
             (
                 DynamoErrorType::ConnectionTimeout,

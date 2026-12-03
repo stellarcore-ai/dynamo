@@ -7,6 +7,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 #[cfg(test)]
@@ -23,9 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::worker_monitor::LoadThresholdConfig;
 use super::{
-    GenerateEngineSelection, KvSourceMembershipWatch, Model, RuntimeConfigWatch,
-    SystemOneExecutionSelection, SystemOneSelectionError, WorkerSet,
-    kv_source_watch::KvSourceMembershipCoordinator, runtime_config_watch,
+    KvSourceMembershipWatch, Model, RuntimeConfigWatch, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet, kv_source_watch::KvSourceMembershipCoordinator,
+    runtime_config_watch,
 };
 
 use dynamo_runtime::{
@@ -126,8 +127,18 @@ pub enum ModelManagerError {
 /// implausible while keeping the value readable in Grafana dropdowns.
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
+#[derive(Clone)]
+struct WorkerLoss {
+    // Some only after the last group leaves. Keep format history across a
+    // partial PD teardown, where the final group might have no Generate engine.
+    departed_at: Option<tokio::time::Instant>,
+    canonical_name: String,
+    generate_capabilities: HashSet<String>,
+}
+
 #[derive(Default)]
 struct CommittedCatalog {
+    worker_losses: HashMap<String, WorkerLoss>,
     models: Arc<HashMap<String, Arc<Model>>>,
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     aliases: Arc<HashMap<String, String>>,
@@ -171,6 +182,7 @@ pub struct ModelManager {
     /// Atomically published request-plane view. Discovery lifecycle changes are assembled in the
     /// mutable maps above and become visible with one pointer swap.
     catalog: ArcSwap<CommittedCatalog>,
+    model_unavailable_grace: Duration,
 
     /// Per-instance model cards, keyed by instance path. Used for cleanup on worker removal.
     cards: DashMap<String, Arc<ModelDeploymentCard>>,
@@ -281,10 +293,16 @@ impl ModelManager {
     }
 
     pub fn new() -> Self {
+        use dynamo_runtime::config::environment_names::llm::DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS;
+        let grace_secs = std::env::var(DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS)
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(120);
         Self {
             router_policies: Default::default(),
             models: DashMap::new(),
             catalog: ArcSwap::from_pointee(CommittedCatalog::default()),
+            model_unavailable_grace: Duration::from_secs(grace_secs),
             cards: DashMap::new(),
             discovery_groups: DashMap::new(),
             worker_inventory: Default::default(),
@@ -302,7 +320,13 @@ impl ModelManager {
     }
 
     fn publish_catalog_locked(&self) {
-        let models = self
+        self.publish_catalog_with_departures(false);
+    }
+
+    // Called with reservation_lock held. Routing and recently departed names change
+    // in the same snapshot. Keep names and capability keys, never old engines.
+    fn publish_catalog_with_departures(&self, workers_left: bool) {
+        let models: HashMap<_, _> = self
             .models
             .iter()
             .map(|entry| (entry.key().clone(), Arc::new(entry.value().snapshot())))
@@ -317,7 +341,50 @@ impl ModelManager {
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
+        let previous = self.catalog.load();
+        let now = tokio::time::Instant::now();
+        let mut worker_losses = previous.worker_losses.clone();
+        worker_losses.retain(|name, loss| match loss.departed_at {
+            Some(time) => {
+                now.duration_since(time) < self.model_unavailable_grace
+                    && !models.contains_key(name)
+            }
+            None => models.contains_key(name) || workers_left,
+        });
+        if workers_left && !self.model_unavailable_grace.is_zero() {
+            for (name, model) in previous.models.iter() {
+                let remaining = models.get(name);
+                if remaining
+                    .is_some_and(|current| current.worker_set_count() >= model.worker_set_count())
+                {
+                    continue;
+                }
+                let loss = worker_losses
+                    .entry(name.clone())
+                    .or_insert_with(|| WorkerLoss {
+                        departed_at: None,
+                        canonical_name: previous.aliases.get(name).unwrap_or(name).clone(),
+                        generate_capabilities: HashSet::new(),
+                    });
+                for set in model
+                    .worker_sets()
+                    .into_iter()
+                    .filter(|set| set.has_generate_engine())
+                {
+                    loss.generate_capabilities.extend(
+                        set.card()
+                            .runtime_config
+                            .runtime_data
+                            .keys()
+                            .filter(|key| set.supports_runtime_capability(key))
+                            .cloned(),
+                    );
+                }
+                loss.departed_at = remaining.is_none().then_some(now);
+            }
+        }
         self.catalog.store(Arc::new(CommittedCatalog {
+            worker_losses,
             models: Arc::new(models),
             cards: Arc::new(cards),
             aliases: Arc::new(aliases),
@@ -464,6 +531,23 @@ impl ModelManager {
 
     pub(crate) fn get_committed_model(&self, model_name: &str) -> Option<Arc<Model>> {
         self.catalog.load().models.get(model_name).cloned()
+    }
+
+    /// Lookup for inference, distinct from discovery membership and model listing.
+    pub(crate) fn serving_model(&self, name: &str) -> Result<Arc<Model>, ModelManagerError> {
+        let catalog = self.catalog.load();
+        catalog.models.get(name).cloned().ok_or_else(|| {
+            if catalog
+                .worker_losses
+                .get(name)
+                .and_then(|loss| loss.departed_at)
+                .is_some_and(|time| time.elapsed() < self.model_unavailable_grace)
+            {
+                ModelManagerError::ModelUnavailable(name.to_owned())
+            } else {
+                ModelManagerError::ModelNotFound(name.to_owned())
+            }
+        })
     }
 
     /// Committed primary models with their aliases, sorted by name.
@@ -693,6 +777,15 @@ impl ModelManager {
 
     /// Remove a WorkerSet from a Model. Removes the Model if it becomes empty.
     pub fn remove_worker_set(&self, model_name: &str, namespace: &str) -> Option<Arc<WorkerSet>> {
+        self.remove_worker_set_inner(model_name, namespace, true)
+    }
+
+    fn remove_worker_set_inner(
+        &self,
+        model_name: &str,
+        namespace: &str,
+        workers_left: bool,
+    ) -> Option<Arc<WorkerSet>> {
         let _reservation = self.reservation_lock.lock();
         let model = self.models.get(model_name)?;
         let removed = model.remove_worker_set(namespace);
@@ -707,7 +800,7 @@ impl ModelManager {
             self.reconcile_discovery_topology(model_name, &topology_namespace);
         }
         self.remove_model_if_empty(model_name);
-        self.publish_catalog_locked();
+        self.publish_catalog_with_departures(workers_left);
         removed
     }
 
@@ -1043,7 +1136,7 @@ impl ModelManager {
         let lora_after = self.lora_projection_locked();
         self.publish_lora_projection_locked(Self::union_lora_projection(&lora_before, &lora_after));
         self.reconcile_discovery_topology(&group.primary, &topology_namespace);
-        self.publish_catalog_locked();
+        self.publish_catalog_with_departures(true);
         self.publish_lora_projection_locked(lora_after);
         Some(removed)
     }
@@ -1342,6 +1435,35 @@ impl ModelManager {
             .collect()
     }
 
+    /// Resolve an unnamed generate request from one catalog snapshot. Prefer active
+    /// models. If none serve this format, retain the previous single-model default
+    /// (or report ambiguity) until the worker-loss grace period elapses.
+    pub(crate) fn implicit_generate_models(&self, capability: &str) -> Vec<String> {
+        let catalog = self.catalog.load();
+        let active: std::collections::BTreeSet<_> = catalog
+            .models
+            .iter()
+            .filter(|(_, model)| model.has_generate_engine_for_capability(capability))
+            .map(|(name, _)| catalog.aliases.get(name).unwrap_or(name).clone())
+            .collect();
+        if !active.is_empty() {
+            return active.into_iter().collect();
+        }
+        catalog
+            .worker_losses
+            .values()
+            .filter(|entry| {
+                entry
+                    .departed_at
+                    .is_some_and(|time| time.elapsed() < self.model_unavailable_grace)
+                    && entry.generate_capabilities.contains(capability)
+            })
+            .map(|entry| entry.canonical_name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// List Generate models with an engine that advertises `capability`.
     pub fn list_generate_models_for_capability(&self, capability: &str) -> Vec<String> {
         self.catalog
@@ -1571,21 +1693,6 @@ impl ModelManager {
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
             .get_generate_engine_for_capability(capability)
-    }
-
-    /// Select a Generate engine and its routing metadata from one worker set
-    /// that advertises `capability`.
-    pub(crate) fn get_generate_engine_for_capability_with_routing(
-        &self,
-        model: &str,
-        capability: &str,
-    ) -> Result<GenerateEngineSelection, ModelManagerError> {
-        self.catalog
-            .load()
-            .models
-            .get(model)
-            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_generate_engine_for_capability_with_routing(capability)
     }
 
     /// Resolve an alias and select all System One execution inputs from one catalog snapshot.
@@ -2048,84 +2155,84 @@ impl ModelManager {
 
     pub fn remove_chat_completions_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_chat_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_completions_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_completions_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_tensor_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_tensor_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_embeddings_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_embeddings_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_classify_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_classify_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_pooling_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_pooling_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_rerank_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_rerank_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_images_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_images_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_videos_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_videos_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_realtime_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_realtime_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_transcriptions_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_transcriptions_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
 
     pub fn remove_generate_model(&self, model: &str) -> Result<(), ModelManagerError> {
         let namespace = format!("__local_generate_{}", model);
-        self.remove_worker_set(model, &namespace)
+        self.remove_worker_set_inner(model, &namespace, false)
             .map(|_| ())
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))
     }
@@ -4071,6 +4178,73 @@ mod tests {
         assert!(manager.get_model("committed").is_none());
         assert!(manager.get_model("alias").is_none());
         assert_eq!(manager.resolve_canonical_name("alias"), "alias");
+    }
+
+    #[test]
+    fn model_aliases_are_deduplicated_before_implicit_selection() {
+        let manager = ModelManager::new();
+        for (name, aliases) in [("primary", vec!["alias".into()]), ("other", vec![])] {
+            let mut card = ModelDeploymentCard::with_name_only(name);
+            card.aliases = aliases;
+            card.runtime_config
+                .runtime_data
+                .insert("generate".into(), true.into());
+            let set = WorkerSet::new("ns".into(), card.mdcsum().into(), card.clone())
+                .with_generate_engine(Arc::new(UncalledEngine));
+            manager
+                .commit_discovery_group(name, name, set, vec![(name.into(), card)], Vec::new())
+                .unwrap();
+        }
+        assert_eq!(
+            manager.implicit_generate_models("generate"),
+            ["other", "primary"]
+        );
+        manager.remove_discovery_group("primary").unwrap();
+        assert_eq!(manager.implicit_generate_models("generate"), ["other"]);
+        manager.remove_discovery_group("other").unwrap();
+        assert_eq!(
+            manager.implicit_generate_models("generate"),
+            ["other", "primary"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_retains_primary_and_alias_until_grace_expires() {
+        let mut manager = ModelManager::new();
+        for seconds in [0, 7] {
+            manager.model_unavailable_grace = Duration::from_secs(seconds);
+            let mut card = ModelDeploymentCard::with_name_only("primary");
+            card.aliases = vec!["alias".into()];
+            let worker_set = WorkerSet::new("ns".into(), card.mdcsum().into(), card.clone());
+            manager
+                .commit_discovery_group(
+                    "group",
+                    "workers",
+                    worker_set,
+                    vec![("instance".into(), card)],
+                    Vec::new(),
+                )
+                .unwrap();
+            for name in ["primary", "alias"] {
+                assert!(manager.serving_model(name).is_ok());
+            }
+            manager.remove_discovery_group("group").unwrap();
+            if seconds > 0 {
+                for name in ["primary", "alias"] {
+                    assert!(matches!(
+                        manager.serving_model(name),
+                        Err(ModelManagerError::ModelUnavailable(_))
+                    ));
+                }
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+            }
+            for name in ["primary", "alias"] {
+                assert!(matches!(
+                    manager.serving_model(name),
+                    Err(ModelManagerError::ModelNotFound(_))
+                ));
+            }
+        }
     }
 
     #[derive(Debug, Clone)]

@@ -87,6 +87,73 @@ async fn json(response: Response) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+#[tokio::test]
+async fn generate_retains_explicit_and_implicit_model_after_worker_loss() {
+    for (format, valid) in [
+        (sglang(), serde_json::json!({"input_ids":[1]})),
+        (
+            Arc::new(dynamo_vllm_generate::VllmFormat) as SharedFormat,
+            serde_json::json!({"model":"test-model","token_ids":[1],"sampling_params":{}}),
+        ),
+    ] {
+        let state = state();
+        let fail = Arc::new(FailingEngine(
+            dynamo_runtime::error::ErrorType::InvalidArgument,
+        ));
+        // Reaching this typed worker failure proves the route is live.
+        let initial = respond(
+            state.clone(),
+            format.clone(),
+            fail,
+            valid.clone(),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(initial.status(), StatusCode::BAD_REQUEST);
+        let (_, router) = format_generate::router(state.clone(), None, format);
+        let call = async |body: Value| {
+            router
+                .clone()
+                .oneshot(
+                    Request::post("/generate")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        // The Generate worker can leave before the last, non-Generate PD group.
+        let other = dynamo_llm::discovery::WorkerSet::new(
+            "other".into(),
+            "other".into(),
+            dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model"),
+        );
+        assert!(state.manager().add_worker_set("test-model", "other", other));
+        let worker = state
+            .manager()
+            .remove_worker_set("test-model", "test")
+            .unwrap();
+        state
+            .manager()
+            .remove_worker_set("test-model", "other")
+            .unwrap();
+        let response = call(valid.clone()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key("retry-after"));
+        assert_eq!(
+            json(response).await["error"]["type"],
+            "model_temporarily_unavailable"
+        );
+        assert!(
+            state
+                .manager()
+                .add_worker_set_arc("test-model", "test", worker)
+        );
+        assert_eq!(call(valid).await.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 struct ReplayEngine(Vec<Annotated<LLMEngineOutput>>, bool);
 
 #[async_trait::async_trait]

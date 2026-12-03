@@ -125,6 +125,11 @@ pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
     dynamo_runtime::error::match_error_chain(err, CANCELLATION, NON_CANCELLATION)
 }
 
+pub(super) fn request_hit_engine_deadline(err: &(dyn std::error::Error + 'static)) -> bool {
+    super::error::find_canonical_error_in_chain(err)
+        .is_some_and(|error| error.reason().as_str() == "request.deadline_exceeded")
+}
+
 pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
     use dynamo_runtime::error::BackendError;
 
@@ -135,7 +140,8 @@ pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
         DynamoErrorType::Backend(BackendError::ConnectionTimeout),
     ];
     const NON_TIMEOUT: &[DynamoErrorType] = &[];
-    dynamo_runtime::error::match_error_chain(err, TIMEOUT, NON_TIMEOUT)
+    request_hit_engine_deadline(err)
+        || dynamo_runtime::error::match_error_chain(err, TIMEOUT, NON_TIMEOUT)
 }
 
 pub use prometheus::Registry;
@@ -1158,7 +1164,7 @@ pub enum ErrorType {
     Unavailable,
     /// Request cancelled by client or timeout
     Cancelled,
-    /// Backend accepted the request but stopped responding (response inactivity timeout)
+    /// The engine request deadline or the backend response inactivity timer expired
     ResponseTimeout,
     /// Internal server error (500 and other unexpected errors)
     Internal,
@@ -2388,7 +2394,7 @@ impl Drop for InflightGuard {
         match completion {
             RequestCompletion::Error => {
                 let detail = match self.error_type {
-                    ErrorType::ResponseTimeout => "backend stream inactivity timeout",
+                    ErrorType::ResponseTimeout => "backend response timeout",
                     ErrorType::Internal => "internal server error during processing",
                     ErrorType::Validation => "invalid request parameters",
                     ErrorType::NotFound => "model or resource not found",

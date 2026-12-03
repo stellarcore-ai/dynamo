@@ -4,7 +4,7 @@
 use super::*;
 use dynamo_runtime::error::{ErrorReason, ErrorType as Backend};
 
-struct ErrorEngine(Vec<Backend>, bool);
+struct ErrorEngine(Vec<Backend>, bool, &'static str);
 
 impl ErrorEngine {
     fn error(&self) -> DynamoError {
@@ -14,7 +14,7 @@ impl ErrorEngine {
                 .error_type(*kind)
                 .message("invalid params");
             if *kind == Backend::DeadlineExceeded {
-                error = error.reason(ErrorReason::new("router.queue_deadline_exceeded").unwrap());
+                error = error.reason(ErrorReason::new(self.2).unwrap());
             }
             if let Some(cause) = cause {
                 error = error.cause(cause);
@@ -147,7 +147,11 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                     let response = respond(
                         state.clone(),
                         format,
-                        Arc::new(ErrorEngine(kinds.clone(), after_dispatch)),
+                        Arc::new(ErrorEngine(
+                            kinds.clone(),
+                            after_dispatch,
+                            "router.queue_deadline_exceeded",
+                        )),
                         body,
                         HeaderMap::new(),
                     )
@@ -226,5 +230,43 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn engine_request_timeout_metric_is_independent_of_native_wire_format() {
+    for (after_dispatch, streaming) in [(false, false), (true, false), (true, true)] {
+        let state = state();
+        let response = respond(
+            state.clone(),
+            sglang(),
+            Arc::new(ErrorEngine(
+                vec![Backend::DeadlineExceeded],
+                after_dispatch,
+                "request.deadline_exceeded",
+            )),
+            serde_json::json!({"input_ids":[1],"stream":streaming}),
+            HeaderMap::new(),
+        )
+        .await;
+        // Reading the SSE terminator also finalizes the request's metric.
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let count = |kind| {
+            state.metrics_clone().get_request_counter(
+                state.manager().metric_model_for("test-model"),
+                &Endpoint::Generate,
+                &if streaming {
+                    RequestType::Stream
+                } else {
+                    RequestType::Unary
+                },
+                &Status::Error,
+                &kind,
+            )
+        };
+        assert_eq!(count(ErrorType::ResponseTimeout), 1);
+        assert_eq!(count(ErrorType::Internal), 0);
     }
 }

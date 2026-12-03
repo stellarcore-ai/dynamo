@@ -103,6 +103,10 @@ The Rust HTTP server also reads these environment variables, which are not expos
   tasks to finish after shutdown begins. New inference requests are rejected while draining.
 </ParamField>
 
+<ParamField path="DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS" type="integer" default="120">
+When a model loses its last worker, inference requests for that model return HTTP 503 with error type `model_temporarily_unavailable` and no `Retry-After` header. The default two-minute window allows workers to return during a short rolling restart. The model disappears from `/v1/models` immediately so discovery clients see only registered models. Registration restores service as soon as workers are ready. After the window expires, the frontend returns HTTP 404. Set this value to `0` to return 404 immediately. Each frontend tracks its own discovery history in memory.
+</ParamField>
+
 <ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
   HTTP status returned for overload and admission-control rejection. Use `503` only for clients that
   cannot handle 529. Values from 200 through 999 are accepted. Informational values from 100 through

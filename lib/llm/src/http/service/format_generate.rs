@@ -30,8 +30,8 @@ use super::disconnect::{
 };
 use super::metrics::{CancellationLabels, ErrorType, HttpQueueGuard, ResponseMetricCollector};
 use super::openai::{
-    check_model_serving_ready, check_ready, get_body_limit, get_or_create_request_id,
-    preprocessed_context_from_headers,
+    check_ready, get_body_limit, get_or_create_request_id, preprocessed_context_from_headers,
+    ready_model,
 };
 use super::{RouteDoc, service_v2};
 use crate::generate_format::{
@@ -48,18 +48,6 @@ pub(super) const DEFAULT_PATH: &str = "/generate";
 struct GenerateRoute {
     state: Arc<service_v2::State>,
     format: SharedFormat,
-}
-
-fn canonical_generate_models(
-    manager: &crate::discovery::ModelManager,
-    models: Vec<String>,
-) -> Vec<String> {
-    models
-        .into_iter()
-        .map(|model| manager.resolve_canonical_name(&model))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 pub fn router(
@@ -106,12 +94,34 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let error = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
-    let body = format.worker_error_body(&error).to_string();
-    (error.kind, body)
+    let failure = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
+    let body = format.worker_error_body(&failure).to_string();
+    (worker_metric_kind(failure.kind, error), body)
+}
+
+// Native formats own their wire errors. Attribute a request deadline independently
+// of whether the format exposes it as a generic 5xx.
+fn worker_metric_kind(kind: ErrorType, error: &(dyn std::error::Error + 'static)) -> ErrorType {
+    if matches!(kind, ErrorType::Internal | ErrorType::Unavailable)
+        && super::metrics::request_hit_engine_deadline(error)
+    {
+        ErrorType::ResponseTimeout
+    } else {
+        kind
+    }
 }
 
 fn adapt_openai_error(format: &SharedFormat, response: super::openai::ErrorResponse) -> Response {
+    if response.1.is_departed_model() {
+        let mut body = format.error_body(response.0, response.1.message());
+        if let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) {
+            error.insert(
+                "type".into(),
+                super::openai::ErrorMessage::DEPARTED_MODEL_TYPE.into(),
+            );
+        }
+        return (response.0, Json(body)).into_response();
+    }
     let error = ClientError {
         status: response.0,
         message: response.1.message().to_string(),
@@ -265,12 +275,7 @@ async fn handler(
     let model = match model {
         Some(model) => Ok(state.manager().resolve_canonical_name(&model)),
         None => {
-            let mut models = canonical_generate_models(
-                state.manager(),
-                state
-                    .manager()
-                    .list_generate_models_for_capability(capability),
-            );
+            let mut models = state.manager().implicit_generate_models(capability);
             match models.len() {
                 1 => Ok(models.remove(0)),
                 0 => Err((
@@ -335,13 +340,18 @@ async fn handler(
         Ok(model) => model,
         Err((status, message)) => return reject(error_response(format, status, message)),
     };
-    if let Err(response) = check_model_serving_ready(state, &model) {
-        return reject(adapt_openai_error(format, response));
-    }
-    let selection = match state
-        .manager()
-        .get_generate_engine_for_capability_with_routing(&model, capability)
-    {
+    let selected = match ready_model(state, &model) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => {
+            return reject(error_response(
+                format,
+                StatusCode::NOT_FOUND,
+                &format!("Model not found: {model}"),
+            ));
+        }
+        Err(response) => return reject(adapt_openai_error(format, response)),
+    };
+    let selection = match selected.get_generate_engine_for_capability_with_routing(capability) {
         Ok(selection) => selection,
         Err(error) => {
             let status = match error {
@@ -515,7 +525,7 @@ impl Dispatch {
                         .inc_rejection(&model, super::metrics::Endpoint::Generate);
                     ErrorType::Unavailable
                 } else {
-                    failure.kind
+                    worker_metric_kind(failure.kind, error.as_ref())
                 };
                 if error_type == ErrorType::Internal {
                     tracing::error!(%request_id, error = %format!("{error:#}"), "generate engine call failed");
@@ -560,7 +570,7 @@ impl Dispatch {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
                     let response = worker_error_response(&format, &failure);
-                    inflight_guard.mark_error(failure.kind);
+                    inflight_guard.mark_error(worker_metric_kind(failure.kind, &error));
                     response
                 }
                 _ => cancelled(&mut inflight_guard),

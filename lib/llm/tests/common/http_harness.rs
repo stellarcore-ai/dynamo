@@ -37,6 +37,8 @@ pub async fn load_agent_fixture(name: &str) -> Result<Script> {
 }
 
 pub struct HarnessService {
+    #[allow(dead_code)]
+    pub state: Arc<dynamo_llm::http::service::service_v2::State>,
     pub base_url: String,
     pub client: reqwest::Client,
     pub engine: Arc<ScriptedChatEngine>,
@@ -109,7 +111,8 @@ impl HarnessService {
             .build()
             .expect("failed to build harness HTTP service");
 
-        let metrics = service.state_clone().metrics_clone();
+        let state = service.state_clone();
+        let metrics = state.metrics_clone();
         let checksum = card.mdcsum().to_string();
         service
             .model_manager()
@@ -122,6 +125,7 @@ impl HarnessService {
         wait_for_health(&client, &base_url).await;
 
         Self {
+            state,
             base_url,
             client,
             engine,

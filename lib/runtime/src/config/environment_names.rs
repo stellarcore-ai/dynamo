@@ -406,6 +406,9 @@ pub mod llm {
     /// value is read and cached on first use.
     pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = "DYN_HTTP_OVERLOAD_STATUS_CODE";
 
+    /// Seconds to report a recently departed model as temporarily unavailable (default 120; zero disables).
+    pub const DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS: &str = "DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS";
+
     /// Retry-After delay, in positive seconds, advertised for HTTP overload rejections.
     pub const DYN_HTTP_RETRY_AFTER_SECS: &str = "DYN_HTTP_RETRY_AFTER_SECS";
 
@@ -1240,6 +1243,7 @@ mod tests {
             llm::DYN_HTTP_LISTEN_BACKLOG,
             llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
             llm::DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS,
+            llm::DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS,
             llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
             llm::DYN_HTTP_RETRY_AFTER_SECS,
             llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,

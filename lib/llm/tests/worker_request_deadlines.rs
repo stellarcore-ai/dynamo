@@ -111,6 +111,7 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
             http.model_manager()
                 .add_chat_completions_model("test", card.mdcsum(), Arc::new(router))
                 .unwrap();
+            let state = http.state_clone();
             let cancel = CancellationToken::new();
             let service = http.spawn_with_listener(cancel.clone(), listener).await;
             let caller = reqwest::Client::builder()
@@ -141,6 +142,18 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
             for status in [200, 504, 504, 200] {
                 check(status).await;
             }
+            use dynamo_llm::http::service::metrics::{Endpoint, ErrorType, RequestType, Status};
+            let count = |kind| {
+                state.metrics_clone().get_request_counter(
+                    "test",
+                    &Endpoint::ChatCompletions,
+                    &RequestType::Unary,
+                    &Status::Error,
+                    &kind,
+                )
+            };
+            assert!(count(ErrorType::ResponseTimeout) > 0);
+            assert_eq!(count(ErrorType::Internal), 0);
             client.override_discovered_instances(Vec::new());
             check(503).await;
             assert_eq!(engine.take_requests().await.len(), 12);

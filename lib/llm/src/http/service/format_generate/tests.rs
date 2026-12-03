@@ -4,17 +4,6 @@
 use super::*;
 
 #[test]
-fn model_aliases_are_deduplicated_before_implicit_selection() {
-    let manager = crate::discovery::ModelManager::new();
-    assert!(manager.register_alias("alias", "primary"));
-    let models = ["primary", "alias", "other"].map(String::from).to_vec();
-    assert_eq!(
-        canonical_generate_models(&manager, models),
-        ["other", "primary"]
-    );
-}
-
-#[test]
 fn forwarded_router_metadata_reaches_the_tracker_and_leaves_the_payload() {
     let state = crate::http::service::service_v2::HttpService::builder()
         .build()
