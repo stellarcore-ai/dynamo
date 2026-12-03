@@ -440,7 +440,7 @@ impl RoutingHost {
         }
     }
 
-    pub(crate) fn peek_next_worker(&self) -> Option<u64> {
+    pub(crate) fn peek_next_worker(&self) -> anyhow::Result<u64> {
         match &self.policy {
             RoutingPolicy::Hosted(picker) => match &self.hosted_occupancy {
                 Some(occupancy) => occupancy.peek(&self.inner, picker),
@@ -452,13 +452,14 @@ impl RoutingHost {
                             None,
                             &HostedSelectionRequest::new(0).with_preview(true),
                         )
-                    })
-                    .ok()
-                    .and_then(Result::ok),
+                    })?
+                    .map_err(super::map_scheduler_error),
             },
-            RoutingPolicy::DeviceAwareWeighted => self.inner.peek_next_worker(),
-            RoutingPolicy::Direct => None,
-            RoutingPolicy::Kv(_) => None,
+            RoutingPolicy::DeviceAwareWeighted | RoutingPolicy::Direct => self
+                .inner
+                .peek_selectable_worker()?
+                .ok_or_else(|| anyhow::anyhow!("routing policy did not supply an advisory worker")),
+            RoutingPolicy::Kv(_) => anyhow::bail!("KV worker selection requires a match request"),
         }
     }
 

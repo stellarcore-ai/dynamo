@@ -32,7 +32,13 @@ impl RoutingHost {
             .filter
             .filter_worker_ids_for_lora(Some(&lora_name), &routable);
         if candidates.is_empty() {
-            anyhow::bail!("No workers available after LoRA filtering (lora={lora_name})");
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(format!(
+                    "No workers available after LoRA filtering (lora={lora_name})"
+                ))
+                .build()
+                .into());
         }
 
         let free = self

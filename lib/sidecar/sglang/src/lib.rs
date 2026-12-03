@@ -27,6 +27,7 @@ mod drain;
 pub mod engine;
 mod headless;
 mod native_http;
+mod progress;
 
 /// Generated SGLang gRPC types, temporarily exposed for the Mocker server
 /// until SGLang publishes its upstream protocol package.

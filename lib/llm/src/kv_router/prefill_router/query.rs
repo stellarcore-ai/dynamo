@@ -8,6 +8,7 @@ use dynamo_kv_router::{
     protocols::{BlockExtraInfo, RoutingConstraints, WorkerId, WorkerWithDpRank},
     scheduling::queue::BookingHandle,
 };
+use dynamo_runtime::error::{DynamoError, ErrorType};
 
 use super::{PrefillError, PrefillLifecycleState, PrefillRouter};
 
@@ -68,18 +69,19 @@ impl PrefillRouter {
         if reservation_id.is_empty() {
             anyhow::bail!("prefill reservation ID must not be empty");
         }
+        let inactive = || {
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(PrefillError::NotActivated.to_string())
+                .build()
+        };
         if self.lifecycle_state() != PrefillLifecycleState::Active {
-            return Err(anyhow::anyhow!(PrefillError::NotActivated));
+            return Err(inactive().into());
         }
-        let binding = self
-            .binding
-            .load_full()
-            .ok_or_else(|| anyhow::anyhow!(PrefillError::NotActivated))?;
+        let binding = self.binding.load_full().ok_or_else(inactive)?;
         let router = &binding.router;
         let Some(chooser) = router.kv_router_if_enabled() else {
-            let worker_id = router
-                .peek_next_worker()
-                .ok_or_else(|| anyhow::anyhow!("No workers available for prefill"))?;
+            let worker_id = router.peek_next_worker()?;
             return Ok(PrefillReservation {
                 worker: WorkerWithDpRank::new(worker_id, 0),
                 dp_rank: None,

@@ -7,7 +7,7 @@ use crate::pipeline::network::egress::route_span::{
     get_route_trace_context, record_route_error, record_route_span_start, wrap_route_span,
 };
 use crate::{
-    component::{Client, DeviceType, Endpoint, Instance, RoutingInstances},
+    component::{Client, DeviceType, Endpoint, Instance, RoutingInstances, WorkerAttempt},
     discovery::EndpointInstanceId,
     dynamo_nvtx_range,
     engine::{AsyncEngine, AsyncEngineContext, Data},
@@ -39,6 +39,7 @@ use tracing::Instrument;
 
 // The decoder can finish on a local stop token and drop its input without polling EOF.
 struct WorkerResponseCompletion {
+    attempt: WorkerAttempt,
     client: Client,
     id: u64,
     context: Arc<dyn AsyncEngineContext>,
@@ -54,6 +55,7 @@ impl Drop for WorkerResponseCompletion {
             && !self.context.is_killed()
             && (self.context.locally_completed() || (self.eof && !self.context.is_stopped()))
         {
+            self.attempt.note_data();
             self.client.record_request_success(self.id);
         }
     }
@@ -1016,10 +1018,14 @@ where
         {
             return Ok(());
         }
-        anyhow::bail!(
-            "instance_id={instance_id} not found for endpoint {}",
-            self.client.endpoint.id()
-        )
+        Err(DynamoError::builder()
+            .error_type(ErrorType::WorkerUnavailable)
+            .message(format!(
+                "instance_id={instance_id} not found for endpoint {}",
+                self.client.endpoint.id()
+            ))
+            .build()
+            .into())
     }
 
     fn ensure_discovered_for_dispatch(&self, instance_id: u64) -> anyhow::Result<()> {
@@ -1501,15 +1507,13 @@ where
     /// `None` for [`RouterMode::Direct`] (caller-supplied routing); panics for
     /// [`RouterMode::KV`], which selects via `kv_chooser::find_best_match`.
     pub fn peek_next_worker(&self) -> Option<u64> {
-        // Select among free (admission-eligible) workers — see select_next_worker
-        // for the per-mode selection rationale.
-        let routing_instances = self.client.routing_instances();
-        let instance_ids = routing_instances.free_ids();
-        if instance_ids.is_empty() {
-            return None;
-        }
+        self.peek_selectable_worker().ok().flatten()
+    }
 
-        match self.router_mode {
+    /// Preserve the distinction between an empty route, a busy pool and a mode
+    /// without advisory selection. Select against the snapshot that was checked.
+    pub fn peek_selectable_worker(&self) -> anyhow::Result<Option<u64>> {
+        self.with_selectable_worker_ids(|instance_ids| match self.router_mode {
             RouterMode::DeviceAwareWeighted => {
                 let state = self.occupancy_state.as_deref()?;
                 let device_type_map: HashMap<u64, Option<DeviceType>> = self
@@ -1564,7 +1568,7 @@ where
                     selector.select_instance(instance_ids, &|_| 0, true)
                 }
             }
-        }
+        })
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1582,13 +1586,7 @@ where
         pinned_worker: Option<u64>,
     ) -> anyhow::Result<(u64, Option<OccupancyPermit>)> {
         if let Some(instance_id) = pinned_worker {
-            let routing_instances = self.client.routing_instances();
-            if !routing_instances.routable_ids().contains(&instance_id) {
-                return Err(anyhow::anyhow!(
-                    "instance_id={instance_id} not found for endpoint {}",
-                    self.client.endpoint.id()
-                ));
-            }
+            self.ensure_routable(instance_id)?;
             let permit = self
                 .occupancy_state
                 .clone()
@@ -1758,7 +1756,7 @@ where
                 return Err(error);
             }
         };
-        let probe = self.begin_deadline_probe(instance_id, &route_span)?;
+        let attempt = self.begin_worker_attempt(instance_id, &route_span)?;
         let establish_timeout = self
             .establish_timeout
             .filter(|_| self.fault_detection_enabled);
@@ -1777,7 +1775,7 @@ where
             .generate(request)
             .instrument(route_span.clone())
             .await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span, probe)?;
+        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span, attempt)?;
         Ok((metadata, stream))
     }
 
@@ -1913,16 +1911,16 @@ where
         }
     }
 
-    fn begin_deadline_probe(
+    fn begin_worker_attempt(
         &self,
         instance_id: u64,
         span: &tracing::Span,
-    ) -> anyhow::Result<Option<Arc<()>>> {
+    ) -> anyhow::Result<WorkerAttempt> {
         if !self.fault_detection_enabled {
-            return Ok(None);
+            return Ok(WorkerAttempt::default());
         }
         self.client
-            .begin_deadline_probe(
+            .begin_worker_attempt(
                 instance_id,
                 self.response_timeout
                     .unwrap_or(std::time::Duration::from_secs(300)),
@@ -1939,7 +1937,7 @@ where
         stream: anyhow::Result<ManyOut<U>>,
         instance_id: u64,
         route_span: tracing::Span,
-        probe: Option<Arc<()>>,
+        attempt: WorkerAttempt,
     ) -> anyhow::Result<ManyOut<U>> {
         let stream = match stream {
             Ok(stream) => stream,
@@ -1972,10 +1970,11 @@ where
                                 self.client.mark_overloaded_immediate(instance_id);
                             }
                         }
-                    } else if find_worker_error(err.as_ref(), DynamoError::is_request_deadline)
-                        .is_some()
+                    } else if let Some(deadline) =
+                        find_worker_error(err.as_ref(), DynamoError::is_request_deadline)
                     {
-                        self.client.record_request_deadline(instance_id);
+                        self.client
+                            .record_request_deadline(instance_id, &attempt, deadline);
                     } else if is_inhibited(err.as_ref()) {
                         tracing::debug!(
                             "Reporting instance {instance_id} down due to error: {err}"
@@ -1997,23 +1996,23 @@ where
         let response_ctx = engine_ctx.clone();
         let carries_data = self.response_carries_data;
         let stream = async_stream::stream! {
-            let mut probe = probe;
             let mut stream = stream;
             let mut outcome = WorkerResponseCompletion {
-                client, id: instance_id, context: response_ctx, saw_data: false, failed: false, eof: false,
+                attempt, client, id: instance_id, context: response_ctx, saw_data: false, failed: false, eof: false,
             };
             while let Some(item) = stream.next().await {
                 if let Some(err) = item.err() {
-                    if !outcome.failed && find_worker_error(&err, DynamoError::is_request_deadline).is_some() {
-                        outcome.client.record_request_deadline(instance_id);
+                    if !outcome.failed && let Some(deadline) = find_worker_error(&err, DynamoError::is_request_deadline) {
+                        outcome.client.record_request_deadline(instance_id, &outcome.attempt, deadline);
                     } else if is_inhibited(&err) {
                         outcome.client.report_instance_down(instance_id);
                     }
                     outcome.failed = true;
-                    drop(probe.take());
-                } else if !outcome.failed && !outcome.saw_data && carries_data(&item) {
+                    drop(outcome.attempt.probe.take());
+                } else if !outcome.failed && carries_data(&item) {
                     outcome.saw_data = true;
-                    if let Some(permit) = probe.take() {
+                    outcome.attempt.note_data();
+                    if let Some(permit) = outcome.attempt.probe.take() {
                         outcome.client.record_probe_data(instance_id, &permit);
                     }
                 }
@@ -2135,7 +2134,7 @@ where
             return Err(error);
         }
 
-        let probe = self.begin_deadline_probe(instance_id, &route_span)?;
+        let attempt = self.begin_worker_attempt(instance_id, &route_span)?;
         STAGE_DURATION_SECONDS
             .with_label_values(&[STAGE_ROUTE])
             .observe(route_start.elapsed().as_secs_f64());
@@ -2146,7 +2145,7 @@ where
             .generate_bidirectional(instance, address, input)
             .instrument(route_span.clone())
             .await;
-        self.wrap_with_fault_detection(stream, instance_id, route_span, probe)
+        self.wrap_with_fault_detection(stream, instance_id, route_span, attempt)
     }
 }
 
@@ -2195,9 +2194,12 @@ where
             RouterMode::RoundRobin | RouterMode::Random => {}
         }
 
+        let selector = self.selector(self.router_mode)?;
         let instance_id = self
-            .select_next_worker()
-            .ok_or_else(|| anyhow::anyhow!("no instances available for bidirectional routing"))?;
+            .with_selectable_worker_ids(|ids| selector.select_instance(ids, &|_| 0, false))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("instance selector returned no target for a nonempty pool")
+            })?;
 
         self.bidirectional_dispatch(instance_id, input).await
     }
@@ -2659,7 +2661,14 @@ mod tests {
                 Arc::new(Controller::default()),
             );
             let mut stream = router
-                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none(), None)
+                .wrap_with_fault_detection(
+                    Ok(stream),
+                    id,
+                    tracing::Span::none(),
+                    router
+                        .begin_worker_attempt(id, &tracing::Span::none())
+                        .unwrap(),
+                )
                 .unwrap();
             assert!(stream.next().await.unwrap().err().is_some());
             assert_eq!(
@@ -2761,7 +2770,7 @@ mod tests {
                     Err(admission_refusal(dp_rank).into()),
                     instance_id,
                     tracing::Span::none(),
-                    None,
+                    WorkerAttempt::default(),
                 )
                 .expect_err("the refusal propagates");
             assert!(
@@ -2806,7 +2815,7 @@ mod tests {
             Err(connection_failure.into()),
             instance_id,
             tracing::Span::none(),
-            None,
+            WorkerAttempt::default(),
         );
         assert!(
             !client.instance_ids_avail().contains(&instance_id),
@@ -3963,15 +3972,30 @@ mod tests {
             let ctx = Arc::new(Controller::default());
             client.record_request_success(id);
             client.override_discovered_instances(vec![id]);
-            for _ in 0..2 {
-                client.record_request_deadline(id);
-            }
             let items = tokio_stream::iter([TestResponse { error: None }]);
             let stream = ResponseStream::new(Box::pin(items), ctx.clone());
             let mut wrapped = router
-                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none(), None)
+                .wrap_with_fault_detection(
+                    Ok(stream),
+                    id,
+                    tracing::Span::none(),
+                    router
+                        .begin_worker_attempt(id, &tracing::Span::none())
+                        .unwrap(),
+                )
                 .unwrap();
             assert!(wrapped.next().await.is_some());
+            for _ in 0..2 {
+                client.record_request_deadline(
+                    id,
+                    &client
+                        .begin_worker_attempt(id, std::time::Duration::from_secs(30))
+                        .unwrap(),
+                    &DynamoError::builder()
+                        .class(ErrorType::DeadlineExceeded)
+                        .build(),
+                );
+            }
             match signal {
                 "local" => ctx.stop_after_local_completion(),
                 "stop" => {
@@ -3985,7 +4009,15 @@ mod tests {
                 _ => {}
             }
             drop(wrapped);
-            client.record_request_deadline(id);
+            client.record_request_deadline(
+                id,
+                &client
+                    .begin_worker_attempt(id, std::time::Duration::from_secs(30))
+                    .unwrap(),
+                &DynamoError::builder()
+                    .class(ErrorType::DeadlineExceeded)
+                    .build(),
+            );
             assert_eq!(
                 client.instance_ids_avail().contains(&id),
                 clears,
@@ -4036,9 +4068,12 @@ mod tests {
                 let err = DynamoError::builder()
                     .class(ErrorType::DeadlineExceeded)
                     .build();
+                let attempt = router
+                    .begin_worker_attempt(id, &tracing::Span::none())
+                    .unwrap();
                 start.wait().await;
                 let error = router
-                    .wrap_with_fault_detection(Err(err.into()), id, tracing::Span::none(), None)
+                    .wrap_with_fault_detection(Err(err.into()), id, tracing::Span::none(), attempt)
                     .unwrap_err();
                 assert!(
                     find_worker_error(error.as_ref(), DynamoError::is_request_deadline).is_some()
@@ -4105,7 +4140,15 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(dispatch.unary.lock().unwrap().len(), 3);
-        client.record_request_deadline(id);
+        client.record_request_deadline(
+            id,
+            &client
+                .begin_worker_attempt(id, std::time::Duration::from_secs(30))
+                .unwrap(),
+            &DynamoError::builder()
+                .class(ErrorType::DeadlineExceeded)
+                .build(),
+        );
         assert!(
             client.instance_ids_avail().is_empty(),
             "one deadline during provisional recovery must inhibit again"

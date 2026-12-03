@@ -54,6 +54,11 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
                 error: Some(deadline()),
                 ..Annotated::from_error("deadline")
             };
+            let prefill_deadline = || {
+                let mut err = deadline();
+                err.mark_worker_progress_during_deadline();
+                err
+            };
             let success = || Ok(vec![chunk("ok", Some("stop"))]);
             let engine = Arc::new(scripted_chat_engine::ScriptedChatEngine::new([
                 Err(deadline().into()),
@@ -62,7 +67,15 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
                 success(),
                 Err(deadline().into()),
                 Ok(vec![chunk("partial", None), failed()]),
-                Err(deadline().into()), // third consecutive deadline
+                Err(prefill_deadline().into()),
+                Ok(vec![Annotated {
+                    error: Some(prefill_deadline()),
+                    ..Annotated::from_error("deadline")
+                }]),
+                Err(prefill_deadline().into()),
+                Err(deadline().into()),
+                Err(deadline().into()),
+                Err(deadline().into()), // third deadline without progress
                 Err(deadline().into()), // first recovery probe
                 success(),              // next recovery probe
                 Err(deadline().into()),
@@ -127,12 +140,14 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
                     .await
                     .unwrap();
                 let code = response.status().as_u16();
-                if code == 503 {
+                if code == 503 || code == 504 {
                     assert!(!response.headers().contains_key("retry-after"));
                 }
                 assert_eq!(code, status, "{}", response.text().await.unwrap());
             };
-            for status in [504, 200, 504, 200, 504, 504, 504, 503] {
+            for status in [
+                504, 200, 504, 200, 504, 504, 504, 504, 504, 504, 504, 504, 503,
+            ] {
                 check(status).await;
             }
             client.override_discovered_instances(vec![worker_id]);
@@ -156,7 +171,7 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
             assert_eq!(count(ErrorType::Internal), 0);
             client.override_discovered_instances(Vec::new());
             check(503).await;
-            assert_eq!(engine.take_requests().await.len(), 12);
+            assert_eq!(engine.take_requests().await.len(), 17);
             cancel.cancel();
             service.await.unwrap().unwrap();
             runtime.shutdown();

@@ -42,6 +42,7 @@ pub struct Fixture {
     health: watch::Sender<Option<bool>>,
     health_calls: watch::Receiver<usize>,
     load: Arc<Mutex<Value>>,
+    load_calls: watch::Receiver<usize>,
     engine_state: watch::Sender<Option<pb::EngineStateSnapshot>>,
     http: Option<http::Peer>,
 }
@@ -72,6 +73,14 @@ impl Fixture {
 
     pub fn set_load(&self, load: Value) {
         *self.load.lock().unwrap() = load;
+    }
+
+    pub async fn wait_for_load_calls(&self, count: usize) {
+        self.load_calls
+            .clone()
+            .wait_for(|calls| *calls >= count)
+            .await
+            .unwrap();
     }
 
     pub fn respond(&self, request_id: &str, responses: Vec<pb::GenerateResponse>) {
@@ -139,7 +148,9 @@ impl SidecarFixture for Fixture {
             ..Default::default()
         }));
         let load = Arc::new(Mutex::new(Self::idle_prefill_load()));
+        let (load_tx, load_calls) = watch::channel(0);
         let controlled = ControlledService {
+            load_calls: load_tx,
             load: load.clone(),
             inner: service.clone(),
             control,
@@ -172,6 +183,7 @@ impl SidecarFixture for Fixture {
             health_calls,
             engine_state,
             load,
+            load_calls,
             http: None,
         }
     }
@@ -397,6 +409,7 @@ impl WireFixture for Fixture {
 
 #[derive(Clone)]
 struct ControlledService {
+    load_calls: watch::Sender<usize>,
     inner: SglangMockerService,
     control: Controller<Adapter>,
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
@@ -484,7 +497,9 @@ macro_rules! delegate_service {
                 &self,
                 _request: Request<pb::GetLoadRequest>,
             ) -> Result<Response<pb::GetLoadResponse>, Status> {
-                Ok(Response::new(pb::GetLoadResponse { json_info: self.load.lock().unwrap().to_string() }))
+                let json_info = self.load.lock().unwrap().to_string();
+                self.load_calls.send_modify(|n| *n += 1);
+                Ok(Response::new(pb::GetLoadResponse { json_info }))
             }
 
             async fn get_model_info(

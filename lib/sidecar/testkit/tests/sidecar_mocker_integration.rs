@@ -941,6 +941,74 @@ fn http_request() -> PreprocessedRequest {
 }
 
 #[tokio::test]
+async fn sglang_prefill_deadline_reports_forward_progress_before_first_output() {
+    use dynamo_sglang_sidecar::proto as pb;
+    bounded("prefill forward progress", async {
+        let mut fixture = sglang_fixture::Fixture::start(
+            Controller::default(),
+            FixtureConfig {
+                disaggregation_mode: DisaggregationMode::Prefill,
+                ..Default::default()
+            },
+        )
+        .await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        fixture.set_load(json!([{"dp_rank": 0, "total_prefill_uncached_tokens": 80}]));
+        for advanced in [true, false] {
+            let ctx = mock_context();
+            fixture.respond(
+                ctx.id(),
+                vec![pb::GenerateResponse {
+                    finished: true,
+                    meta_info: [(
+                        "finish_reason".into(),
+                        json!({"type": "abort", "status_code": 504}).to_string(),
+                    )]
+                    .into(),
+                    ..Default::default()
+                }],
+            );
+            let mut stream = engine
+                .generate(
+                    request("mocker-model", vec![11], 1),
+                    GenerateContext::new(ctx, None),
+                )
+                .await
+                .unwrap();
+            assert!(
+                stream
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .disaggregated_params
+                    .is_some()
+            );
+            if advanced {
+                fixture.wait_for_load_calls(1).await;
+                fixture.set_load(json!([{"dp_rank": 0, "total_prefill_uncached_tokens": 160}]));
+                // By the third RPC the second response has been processed.
+                fixture.wait_for_load_calls(3).await;
+            } else {
+                fixture.wait_for_load_calls(5).await;
+            }
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(error.is_request_deadline());
+            assert_eq!(
+                serde_json::to_value(error)
+                    .unwrap()
+                    .get("worker_progress_during_deadline")
+                    .is_some(),
+                advanced
+            );
+        }
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sglang_prefill_drain_tracks_both_transports_and_engine_transfers() {
     bounded("prefill drain", async {
         let mut fixture = sglang_fixture::Fixture::start_http(

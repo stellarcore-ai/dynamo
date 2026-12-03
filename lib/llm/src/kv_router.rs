@@ -558,7 +558,11 @@ fn map_scheduler_error(error: scheduling::KvSchedulerError) -> anyhow::Error {
             (ErrorType::ResourceExhausted, true)
         }
         scheduling::KvSchedulerError::DeadlineExceeded => (ErrorType::DeadlineExceeded, false),
-        scheduling::KvSchedulerError::AllEligibleWorkersFiltered => (ErrorType::Unavailable, false),
+        scheduling::KvSchedulerError::NoEndpoints
+        | scheduling::KvSchedulerError::SubscriberShutdown
+        | scheduling::KvSchedulerError::AllEligibleWorkersFiltered => {
+            (ErrorType::Unavailable, false)
+        }
         scheduling::KvSchedulerError::UnknownPolicyClass(_) => (ErrorType::InvalidArgument, false),
         _ => return error.into(),
     };
@@ -2036,6 +2040,24 @@ mod tests {
     };
 
     #[test]
+    fn kv_endpoint_loss_is_http_unavailable_without_retry_after() {
+        use crate::http::service::ErrorMessage;
+        use axum::response::IntoResponse;
+        for error in [
+            KvSchedulerError::NoEndpoints,
+            KvSchedulerError::SubscriberShutdown,
+        ] {
+            let response = ErrorMessage::from_anyhow(map_scheduler_error(error), "Routing failed")
+                .into_response();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!response.headers().contains_key("retry-after"));
+        }
+    }
+
+    #[test]
     fn all_filtered_workers_map_to_unavailable() {
         let error = map_scheduler_error(KvSchedulerError::AllEligibleWorkersFiltered);
         let dynamo_error = error
@@ -3334,8 +3356,9 @@ mod tests {
                     result
                         .err()
                         .expect("no eligible worker")
-                        .downcast_ref::<KvSchedulerError>(),
-                    Some(KvSchedulerError::NoEndpoints)
+                        .downcast_ref::<DynamoError>()
+                        .map(DynamoError::class),
+                    Some(ErrorType::Unavailable)
                 )),
             }
             assert_eq!(router.pending_count(), 0);

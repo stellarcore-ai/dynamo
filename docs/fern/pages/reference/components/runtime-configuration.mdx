@@ -359,10 +359,17 @@ For image edits, these limits apply alongside the
 
 <ParamField path="DYN_RUNTIME_WORKER_DEADLINE_THRESHOLD" type="integer" default="3">
   With router fault detection enabled, temporarily inhibit a worker on its third consecutive
-  engine-reported request deadline. Three tolerates one or two slow requests while bounding
+  engine-reported request deadline without observed progress. Three tolerates one or two slow requests while bounding
   repeated dispatch to a stalled worker. Set a positive count to change the threshold, or
   `0` to disable this detector. Invalid values use 3. Restart the routing process after changing it.
   Each local routing view counts each request once per worker, in observed completion order.
+  A real output chunk or successful response on the same worker breaks the streak; deadlines
+  for attempts overlapping that progress do not count. While prefill streams are active, the
+  SGLang sidecar also samples GetLoad once per second with a 250 ms deadline. An increase in
+  the same DP rank's cumulative uncached prefill tokens between two samples during an attempt
+  keeps its deadline from counting, even before the first output token. A constant counter,
+  queue occupancy and cache events do not establish progress. Workers without this telemetry
+  use the routing client's observed output and completions alone.
   A nonempty, error-free response clears the streak when it reaches EOF or the decoder
   satisfies a local stop condition. Cancellation, abandoned streams and non-deadline failures
   (including overload and disconnection) neither increment nor clear it. Transport faults can
@@ -373,7 +380,7 @@ For image edits, these limits apply alongside the
   request with migration enabled can retry another worker. With no eligible worker, requests
   return 503. A prefill bootstrap announcement alone does not establish engine progress.
   The first engine output reopens routing immediately with the streak one below the
-  threshold. Another deadline before a successful completion inhibits the worker again.
+  threshold. A new request that times out without intervening progress inhibits the worker again.
   On probe failure, drop, or expiry the next reconciliation allows one new attempt. The
   exclusive routing lease runs from dispatch until the first data item and uses
   `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` when positive, otherwise 300 seconds. Expiry only

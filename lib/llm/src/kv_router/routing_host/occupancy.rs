@@ -62,8 +62,8 @@ impl HostedOccupancy {
         &self,
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         picker: &HostedWorkerPicker,
-    ) -> Option<u64> {
-        let candidates = router.selectable_worker_ids().ok()?;
+    ) -> Result<u64> {
+        let candidates = router.selectable_worker_ids()?;
         let occupancy = |worker_id| self.state.load(worker_id);
         picker
             .select(
@@ -71,7 +71,7 @@ impl HostedOccupancy {
                 Some(&occupancy),
                 &HostedSelectionRequest::new(0).with_preview(true),
             )
-            .ok()
+            .map_err(crate::kv_router::map_scheduler_error)
     }
 }
 

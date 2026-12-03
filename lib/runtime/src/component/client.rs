@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, LazyLock, Mutex as StdMutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -135,8 +135,36 @@ pub struct RoutingInstanceCounts {
     pub free: usize,
 }
 
+/// Captured before transport dispatch, shared with overlapping attempts at this worker.
+#[derive(Default)]
+pub(crate) struct WorkerAttempt {
+    pub(crate) probe: Option<Arc<()>>,
+    progress: Option<Arc<AtomicU64>>,
+    initial: u64,
+}
+
+impl WorkerAttempt {
+    fn new(probe: Option<Arc<()>>, progress: Option<Arc<AtomicU64>>) -> Self {
+        let initial = progress
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::Relaxed));
+        Self {
+            probe,
+            progress,
+            initial,
+        }
+    }
+
+    pub(crate) fn note_data(&self) {
+        if let Some(progress) = &self.progress {
+            progress.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RoutingInstances {
+    progress: Arc<HashMap<u64, Arc<AtomicU64>>>,
     discovered_ids: Vec<u64>,
     routable_ids: Vec<u64>,
     monitor_overloaded_ids: HashSet<u64>,
@@ -156,7 +184,12 @@ pub(crate) struct RoutingInstances {
 impl RoutingInstances {
     fn new(discovered_ids: Vec<u64>) -> Self {
         let availability_initialized = !discovered_ids.is_empty();
+        let progress = discovered_ids
+            .iter()
+            .map(|&id| (id, Arc::default()))
+            .collect();
         Self::from_parts(
+            Arc::new(progress),
             discovered_ids.clone(),
             discovered_ids,
             HashSet::new(),
@@ -166,6 +199,7 @@ impl RoutingInstances {
     }
 
     fn from_parts(
+        progress: Arc<HashMap<u64, Arc<AtomicU64>>>,
         mut discovered_ids: Vec<u64>,
         mut routable_ids: Vec<u64>,
         monitor_overloaded_ids: HashSet<u64>,
@@ -182,6 +216,7 @@ impl RoutingInstances {
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
         Self {
+            progress,
             discovered_ids,
             routable_ids,
             monitor_overloaded_ids,
@@ -252,7 +287,18 @@ impl RoutingInstances {
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
 
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
+        let progress = if old_discovered_ids == new_discovered_ids {
+            self.progress.clone()
+        } else {
+            Arc::new(
+                discovered_ids
+                    .iter()
+                    .map(|id| (*id, self.progress.get(id).cloned().unwrap_or_default()))
+                    .collect(),
+            )
+        };
         Self::from_parts(
+            progress,
             discovered_ids.clone(),
             discovered_ids,
             monitor_overloaded_ids,
@@ -270,6 +316,7 @@ impl RoutingInstances {
             .collect();
 
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             routable_ids,
             self.monitor_overloaded_ids.clone(),
@@ -282,6 +329,7 @@ impl RoutingInstances {
         // Route through from_parts so `free_ids` is recomputed from the new
         // routable set instead of carrying the stale value forward.
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             routable_ids,
             self.monitor_overloaded_ids.clone(),
@@ -292,6 +340,7 @@ impl RoutingInstances {
 
     fn set_overloaded(&self, overloaded_ids: HashSet<u64>) -> Self {
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             overloaded_ids,
@@ -307,6 +356,7 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.insert(instance_id, deadline);
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
@@ -324,6 +374,7 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|_, deadline| *deadline > now);
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
@@ -338,6 +389,7 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|id, _| !removed_ids.contains(id));
         Self::from_parts(
+            self.progress.clone(),
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             monitor_overloaded_ids,
@@ -361,7 +413,10 @@ impl RoutingInstances {
 
 #[derive(Debug)]
 enum DeadlineState {
-    Counting(u32),
+    Counting {
+        count: u32,
+        generation: u64,
+    },
     Inhibited,
     ReadyToProbe,
     // The dispatch future, then the returned stream, owns the strong reference.
@@ -446,7 +501,17 @@ impl RoutingInstancesState {
         next
     }
 
-    fn record_deadline(&self, instance_id: u64, threshold: u32) {
+    fn attempt(&self, id: u64, probe: Option<Arc<()>>) -> WorkerAttempt {
+        WorkerAttempt::new(probe, self.snapshot().progress.get(&id).cloned())
+    }
+
+    fn record_deadline(
+        &self,
+        instance_id: u64,
+        threshold: u32,
+        attempt: &WorkerAttempt,
+        engine_advanced: bool,
+    ) {
         if threshold == 0 {
             return;
         }
@@ -455,15 +520,40 @@ impl RoutingInstancesState {
                 if !current.routable_id_set.contains(&instance_id) {
                     return None;
                 }
+                let counter = current.progress.get(&instance_id)?;
+                let generation = counter.load(Ordering::Relaxed);
+                if !Arc::ptr_eq(attempt.progress.as_ref()?, counter)
+                    || generation != attempt.initial
+                {
+                    return None;
+                }
+                if engine_advanced {
+                    // Break this streak, but do not mark a timed-out request as a
+                    // successful recovery probe or reopen a withdrawn worker.
+                    if matches!(
+                        streaks.get(&instance_id),
+                        Some(DeadlineState::Counting { .. })
+                    ) {
+                        streaks.remove(&instance_id);
+                    }
+                    return None;
+                }
                 let entry = streaks
                     .entry(instance_id)
-                    .or_insert(DeadlineState::Counting(0));
+                    .or_insert(DeadlineState::Counting {
+                        count: 0,
+                        generation,
+                    });
                 let count = match entry {
-                    DeadlineState::Counting(count) => count.saturating_add(1),
+                    DeadlineState::Counting {
+                        count,
+                        generation: last,
+                    } if *last == generation => count.saturating_add(1),
+                    DeadlineState::Counting { .. } => 1,
                     _ => threshold,
                 };
                 if count < threshold {
-                    *entry = DeadlineState::Counting(count);
+                    *entry = DeadlineState::Counting { count, generation };
                     return None;
                 }
                 *entry = DeadlineState::Inhibited;
@@ -490,7 +580,7 @@ impl RoutingInstancesState {
             |current, streaks| {
                 let state = streaks.get_mut(&id)?;
                 match state {
-                    DeadlineState::Counting(_) => None,
+                    DeadlineState::Counting { .. } => None,
                     DeadlineState::ReadyToProbe if current.routable_id_set.contains(&id) => {
                         let permit = Arc::new(());
                         *state = DeadlineState::Probing {
@@ -527,7 +617,10 @@ impl RoutingInstancesState {
                 if !active.ptr_eq(&Arc::downgrade(permit)) {
                     return None;
                 }
-                *state = DeadlineState::Counting(threshold.saturating_sub(1));
+                *state = DeadlineState::Counting {
+                    count: threshold.saturating_sub(1),
+                    generation: current.progress.get(&id)?.load(Ordering::Relaxed),
+                };
                 let mut ids = current.routable_ids.clone();
                 ids.push(id);
                 Some(current.with_routable_ids(ids))
@@ -650,7 +743,7 @@ impl RoutingInstancesState {
                         return false;
                     }
                     match state {
-                        DeadlineState::Counting(_) => {}
+                        DeadlineState::Counting { .. } => {}
                         DeadlineState::Probing {
                             permit,
                             started,
@@ -663,7 +756,7 @@ impl RoutingInstancesState {
                 self.recovery_pending.store(
                     streaks
                         .values()
-                        .any(|state| !matches!(state, DeadlineState::Counting(_))),
+                        .any(|state| !matches!(state, DeadlineState::Counting { .. })),
                     Ordering::Release,
                 );
                 if streaks
@@ -1005,15 +1098,16 @@ impl Client {
         }
     }
 
-    pub(crate) fn begin_deadline_probe(
+    pub(crate) fn begin_worker_attempt(
         &self,
         id: u64,
         max_wait: Duration,
-    ) -> Result<Option<Arc<()>>> {
+    ) -> Result<WorkerAttempt> {
         if self.reconcile_interval.is_zero() || *WORKER_DEADLINE_THRESHOLD == 0 {
-            return Ok(None);
+            return Ok(WorkerAttempt::default());
         }
-        self.routing_instances.begin_deadline_probe(id, max_wait)
+        let probe = self.routing_instances.begin_deadline_probe(id, max_wait)?;
+        Ok(self.routing_instances.attempt(id, probe))
     }
 
     pub(crate) fn record_probe_data(&self, id: u64, permit: &Arc<()>) {
@@ -1021,10 +1115,19 @@ impl Client {
             .record_probe_data(id, permit, *WORKER_DEADLINE_THRESHOLD);
     }
 
-    pub(crate) fn record_request_deadline(&self, instance_id: u64) {
+    pub(crate) fn record_request_deadline(
+        &self,
+        instance_id: u64,
+        attempt: &WorkerAttempt,
+        error: &crate::error::DynamoError,
+    ) {
         if !self.reconcile_interval.is_zero() {
-            self.routing_instances
-                .record_deadline(instance_id, *WORKER_DEADLINE_THRESHOLD);
+            self.routing_instances.record_deadline(
+                instance_id,
+                *WORKER_DEADLINE_THRESHOLD,
+                attempt,
+                error.worker_progress_during_deadline(),
+            );
         }
     }
 
@@ -1851,7 +1954,7 @@ mod tests {
         assert_eq!(disabled, 0);
         let (state, _watcher) = RoutingInstancesState::new(vec![1]);
         for _ in 0..4 {
-            state.record_deadline(1, disabled);
+            state.record_deadline(1, disabled, &state.attempt(1, None), false);
         }
         assert_eq!(state.routable_ids(), vec![1]);
     }
@@ -1860,7 +1963,7 @@ mod tests {
     async fn a_held_probe_expires_without_reopening_on_stale_data() {
         let (state, _watcher) = RoutingInstancesState::new(vec![1, 2]);
         let limit = Duration::from_secs(30);
-        state.record_deadline(1, 1);
+        state.record_deadline(1, 1, &state.attempt(1, None), false);
         state.reconcile_discovered(vec![1, 2]);
         let held = state.begin_deadline_probe(1, limit).unwrap().unwrap();
         tokio::time::advance(limit - Duration::from_secs(1)).await;
@@ -1883,33 +1986,62 @@ mod tests {
         assert_eq!(state.routable_ids(), vec![2]);
         state.record_probe_data(1, &current, 3);
         assert_eq!(state.routable_ids(), vec![1, 2]);
-        state.record_deadline(1, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
         assert_eq!(state.routable_ids(), vec![2]);
+    }
+
+    #[test]
+    fn overlapping_deadlines_only_inhibit_workers_without_progress() {
+        let (state, _watcher) = RoutingInstancesState::new(vec![1, 2]);
+        let start = |id| state.attempt(id, None);
+        let overlapping = start(1);
+        state.record_deadline(1, 2, &overlapping, false);
+        start(1).note_data();
+        for _ in 0..4 {
+            state.record_deadline(1, 2, &overlapping, false);
+        }
+        assert_eq!(state.routable_ids(), vec![1, 2]);
+
+        // An active prefill can make progress internally without sending a token.
+        for _ in 0..4 {
+            state.record_deadline(1, 2, &start(1), false);
+            state.record_deadline(1, 2, &start(1), true);
+        }
+        assert_eq!(state.routable_ids(), vec![1, 2]);
+        for _ in 0..2 {
+            start(2).note_data();
+            state.record_deadline(1, 2, &start(1), false);
+        }
+        assert_eq!(state.routable_ids(), vec![2]);
+        state.reconcile_discovered(vec![2]);
+        state.reconcile_discovered(vec![1, 2]);
+        state.record_deadline(1, 1, &overlapping, false);
+        assert_eq!(state.routable_ids(), vec![1, 2]);
     }
 
     #[test]
     fn deadline_streaks_are_worker_local_and_follow_discovery_membership() {
         let (state, _watcher) = RoutingInstancesState::new(vec![1, 2]);
-        state.record_deadline(1, 3);
-        state.record_deadline(2, 3);
-        state.record_deadline(1, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
+        state.record_deadline(2, 3, &state.attempt(2, None), false);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
         assert_eq!(state.routable_ids(), vec![1, 2]);
-        state.record_deadline(1, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
         assert_eq!(state.routable_ids(), vec![2]);
 
         // Reconciliation readmits a live worker without claiming a successful request.
         state.reconcile_discovered(vec![1, 2]);
-        state.record_deadline(1, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
         assert_eq!(state.routable_ids(), vec![2]);
 
         // A removed instance cannot be resurrected by a late in-flight result.
         state.reconcile_discovered(vec![2]);
-        state.record_deadline(1, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
         state.reconcile_discovered(vec![1, 2]);
-        state.record_deadline(1, 3);
-        state.record_deadline(2, 3);
+        state.record_deadline(1, 3, &state.attempt(1, None), false);
+        state.record_deadline(2, 3, &state.attempt(2, None), false);
         assert_eq!(state.routable_ids(), vec![1, 2]);
-        state.record_deadline(2, 3);
+        state.record_deadline(2, 3, &state.attempt(2, None), false);
         assert_eq!(state.routable_ids(), vec![1]);
     }
 

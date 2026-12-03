@@ -620,6 +620,7 @@ fn bounded_message(mut message: String) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Diagnostic {
     message: String,
+    worker_progress: bool,
     source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -630,6 +631,7 @@ impl Diagnostic {
     pub fn new(value: impl Into<String>) -> Self {
         Self {
             message: bounded_message(value.into()),
+            worker_progress: false,
             source: None,
         }
     }
@@ -652,7 +654,7 @@ impl Diagnostic {
 
 impl PartialEq for Diagnostic {
     fn eq(&self, other: &Self) -> bool {
-        self.message == other.message
+        self.message == other.message && self.worker_progress == other.worker_progress
     }
 }
 
@@ -715,6 +717,7 @@ impl Serialize for DynamoError {
         use serde::ser::SerializeStruct;
 
         let public = self.public_details();
+        let progress = self.worker_progress_during_deadline();
         let dp_rank = match self.error_type() {
             ErrorClass::WorkerRankOverloaded(rank) => Some(rank),
             _ => None,
@@ -726,13 +729,17 @@ impl Serialize for DynamoError {
             .and_then(|source| source.downcast_ref::<DynamoError>());
         let mut state = serializer.serialize_struct(
             "DynamoError",
-            4 + usize::from(self.diagnostic.is_some())
+            4 + usize::from(progress)
+                + usize::from(self.diagnostic.is_some())
                 + usize::from(public.is_some())
                 + usize::from(dp_rank.is_some())
                 + usize::from(caused_by.is_some()),
         )?;
         state.serialize_field("error_type", &self.legacy_wire_error_type())?;
         state.serialize_field("class", &self.class())?;
+        if progress {
+            state.serialize_field("worker_progress_during_deadline", &true)?;
+        }
         state.serialize_field("reason", self.reason())?;
         state.serialize_field("message", &self.message())?;
         if let Some(diagnostic) = &self.diagnostic {
@@ -774,6 +781,8 @@ impl<'de> Deserialize<'de> for DynamoError {
             dp_rank: Option<u32>,
             #[serde(default)]
             caused_by: Option<Box<DynamoError>>,
+            #[serde(default)]
+            worker_progress_during_deadline: bool,
         }
 
         let representation = Representation::deserialize(deserializer)?;
@@ -831,12 +840,16 @@ impl<'de> Deserialize<'de> for DynamoError {
             (diagnostic, None) => diagnostic,
         };
 
-        Ok(Self {
+        let mut error = Self {
             class,
             reason,
             diagnostic,
             public,
-        })
+        };
+        if representation.worker_progress_during_deadline {
+            error.mark_worker_progress_during_deadline();
+        }
+        Ok(error)
     }
 }
 
@@ -924,9 +937,23 @@ impl DynamoError {
     }
 
     /// A deadline reported for one request, distinct from worker response inactivity.
-    pub(crate) fn is_request_deadline(&self) -> bool {
+    pub fn is_request_deadline(&self) -> bool {
         self.class() == ErrorClass::DeadlineExceeded
             && self.reason().as_str() == "request.deadline_exceeded"
+    }
+
+    /// Record engine work observed during this request. This private routing
+    /// hint preserves the deadline's class, reason, HTTP status and retry policy.
+    pub fn mark_worker_progress_during_deadline(&mut self) {
+        if self.is_request_deadline() {
+            self.diagnostic
+                .get_or_insert_with(Diagnostic::default)
+                .worker_progress = true;
+        }
+    }
+
+    pub(crate) fn worker_progress_during_deadline(&self) -> bool {
+        self.is_request_deadline() && self.diagnostic.as_ref().is_some_and(|d| d.worker_progress)
     }
 
     /// Returns the optional private diagnostic.
@@ -1195,6 +1222,34 @@ mod tests {
             assert_static::<DynamoError>();
         }
     };
+
+    #[test]
+    fn only_request_deadlines_carry_private_worker_progress() {
+        let mut error = DynamoError::builder()
+            .class(ErrorClass::DeadlineExceeded)
+            .message("timed out")
+            .build();
+        let mut wire = serde_json::to_value(&error).unwrap();
+        assert!(wire.get("worker_progress_during_deadline").is_none());
+        assert!(
+            !serde_json::from_value::<DynamoError>(wire.clone())
+                .unwrap()
+                .worker_progress_during_deadline()
+        );
+        error.mark_worker_progress_during_deadline();
+        wire["worker_progress_during_deadline"] = true.into();
+        assert_eq!(serde_json::to_value(&error).unwrap(), wire);
+        let decoded = serde_json::from_value::<DynamoError>(wire).unwrap();
+        assert!(decoded.worker_progress_during_deadline());
+        assert_eq!(decoded.reason(), error.reason());
+        assert_eq!(decoded.class(), error.class());
+        assert_eq!(decoded.message(), error.message());
+        let mut unavailable = DynamoError::builder()
+            .class(ErrorClass::Unavailable)
+            .build();
+        unavailable.mark_worker_progress_during_deadline();
+        assert!(!unavailable.worker_progress_during_deadline());
+    }
 
     #[test]
     fn test_msg_constructor() {

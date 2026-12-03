@@ -49,6 +49,7 @@ pub struct SglangSidecarEngine {
     native_http_max_event_bytes: usize,
     state: OnceCell<StartedState>,
     prefill_requests: TaskTracker,
+    prefill_progress: crate::progress::PrefillProgress,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
     lost: CancellationToken,
@@ -231,6 +232,7 @@ impl SglangSidecarEngine {
                 native_http_max_event_bytes,
                 state: OnceCell::new(),
                 prefill_requests: TaskTracker::new(),
+                prefill_progress: Default::default(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
                 lost_reason: Arc::default(),
@@ -249,9 +251,14 @@ impl SglangSidecarEngine {
         // Count the dispatch before the first poll and through the KV handoff.
         // Dropping or exhausting either transport's stream releases the token.
         let token = self.prefill_requests.token();
+        let progress = self.prefill_progress.clone();
+        let started = Instant::now();
         Box::pin(async_stream::stream! {
             let _token = token;
-            while let Some(item) = stream.next().await {
+            while let Some(mut item) = stream.next().await {
+                if let Err(error) = &mut item && error.is_request_deadline() && progress.advanced_since(started) {
+                    error.mark_worker_progress_during_deadline();
+                }
                 yield item;
             }
         })
@@ -380,6 +387,13 @@ impl LLMEngine for SglangSidecarEngine {
                 media_support,
             })
             .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
+        if self.disaggregation_mode.is_prefill() {
+            tokio::spawn(self.prefill_progress.clone().monitor(
+                state_client.clone(),
+                self.prefill_requests.clone(),
+                self.cancel.child_token(),
+            ));
+        }
         tracing::info!(
             model = %config.model,
             mode = ?self.disaggregation_mode,

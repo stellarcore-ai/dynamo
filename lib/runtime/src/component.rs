@@ -70,8 +70,8 @@ mod registry;
 pub mod service;
 
 pub(crate) use client::EndpointDiscoverySource;
-pub(crate) use client::RoutingInstances;
 pub use client::{Client, RoutingInstanceCounts};
+pub(crate) use client::{RoutingInstances, WorkerAttempt};
 pub use endpoint::{StartedEndpoint, build_transport_type};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
