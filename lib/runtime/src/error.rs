@@ -1126,6 +1126,14 @@ impl DynamoErrorBuilder {
 // Utility Functions
 // ============================================================================
 
+/// True when a typed cause reports capacity exhaustion, including legacy worker,
+/// DP-rank and pool refusals. A transport wrapper may hide the refusal at the top level.
+pub fn is_capacity_exhausted(error: &(dyn std::error::Error + 'static)) -> bool {
+    anyhow::Chain::new(error)
+        .filter_map(|cause| cause.downcast_ref::<DynamoError>())
+        .any(|cause| cause.class() == ErrorClass::CapacityExhausted)
+}
+
 /// Check whether an error chain contains a specific set of error types
 /// while not containing any of the excluded error types.
 ///

@@ -39,11 +39,15 @@ impl AsyncEngine<Input, Output, Error> for ErrorEngine {
     }
 }
 
-// Literal outcomes from the two handlers at 5235cfc93d. Each row gives
-// dispatch, SGLang response-stream, and vLLM response-stream outcomes.
+// Each row gives dispatch, SGLang response-stream, and vLLM response-stream outcomes.
 #[tokio::test]
 async fn native_error_phase_and_nested_chain_compatibility() {
     use ErrorType::{Cancelled, Internal, Overload, Unavailable, Validation};
+    let overload = std::env::var("DYN_HTTP_OVERLOAD_STATUS_CODE")
+        .ok()
+        .and_then(|code| code.trim().parse::<StatusCode>().ok())
+        .filter(|status| !status.is_informational())
+        .map_or(529, |status| status.as_u16());
     for (kinds, expected) in [
         (
             vec![Backend::DeadlineExceeded],
@@ -56,8 +60,16 @@ async fn native_error_phase_and_nested_chain_compatibility() {
         (
             vec![Backend::WorkerOverloaded],
             [
-                (503, Unavailable, "engine rejected the request"),
-                (503, Overload, "Service temporarily overloaded"),
+                (overload, Unavailable, "engine rejected the request"),
+                (overload, Overload, "Service temporarily overloaded"),
+                (500, Internal, "internal server error"),
+            ],
+        ),
+        (
+            vec![Backend::CapacityExhausted],
+            [
+                (overload, Unavailable, "engine rejected the request"),
+                (overload, Overload, "Service temporarily overloaded"),
                 (500, Internal, "internal server error"),
             ],
         ),
@@ -149,6 +161,20 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                         },
                         "{kinds:?}"
                     );
+                    let refusal = matches!(
+                        kinds.as_slice(),
+                        [Backend::WorkerOverloaded | Backend::CapacityExhausted]
+                    );
+                    if refusal && (!after_dispatch || (is_sglang && !streaming)) {
+                        let delay = std::env::var("DYN_HTTP_RETRY_AFTER_SECS")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<std::num::NonZeroU64>().ok())
+                            .map_or(1, |value| value.get())
+                            .to_string();
+                        assert_eq!(response.headers()["retry-after"], delay.as_str());
+                    } else if kinds == [Backend::WorkerUnavailable] {
+                        assert!(!response.headers().contains_key("retry-after"));
+                    }
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
@@ -165,6 +191,8 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                         serde_json::json!({"error":{"message":message}})
                     } else {
                         let kind = match status {
+                            429 if refusal => "rate_limit_error",
+                            other if refusal && other == overload && other != 503 => "overloaded",
                             400 => "invalid_request_error",
                             429 => "deadline_exceeded",
                             499 => "request_cancelled",
@@ -193,7 +221,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                         state
                             .metrics_clone()
                             .get_rejection_count("test-model", Endpoint::Generate),
-                        u64::from(!after_dispatch && kinds == [Backend::WorkerOverloaded])
+                        u64::from(!after_dispatch && refusal)
                     );
                 }
             }

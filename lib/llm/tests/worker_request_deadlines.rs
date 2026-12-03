@@ -126,6 +126,9 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
                     .await
                     .unwrap();
                 let code = response.status().as_u16();
+                if code == 503 {
+                    assert!(!response.headers().contains_key("retry-after"));
+                }
                 assert_eq!(code, status, "{}", response.text().await.unwrap());
             };
             for status in [504, 200, 504, 200, 504, 504, 504, 503] {
@@ -138,6 +141,8 @@ async fn default_deadline_threshold_and_successful_recovery_over_http() {
             for status in [200, 504, 504, 200] {
                 check(status).await;
             }
+            client.override_discovered_instances(Vec::new());
+            check(503).await;
             assert_eq!(engine.take_requests().await.len(), 12);
             cancel.cancel();
             service.await.unwrap().unwrap();

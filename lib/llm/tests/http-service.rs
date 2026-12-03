@@ -2581,7 +2581,7 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     .await
     .expect("response headers did not arrive")
     .unwrap();
-    assert_eq!(response.status().as_u16(), 529);
+    assert_eq!(response.status().as_u16(), configured_overload_status());
 
     wait_for_counter(
         &metrics,

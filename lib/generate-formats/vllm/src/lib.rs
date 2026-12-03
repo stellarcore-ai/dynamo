@@ -529,6 +529,18 @@ impl GenerateFormat for VllmFormat {
         })
     }
 
+    fn worker_error_body(&self, error: &dynamo_llm::generate_format::WorkerError) -> Value {
+        if error.kind != dynamo_llm::http::service::metrics::ErrorType::Overload {
+            return self.error_body(error.status, &error.message);
+        }
+        let kind = match error.status {
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            _ => "overloaded",
+        };
+        json!({"error": {"message": error.message, "type": kind, "code": error.status.as_u16()}})
+    }
+
     fn error_body(&self, status: StatusCode, message: &str) -> Value {
         json!({"error": {"message": message, "type": error_type(status), "code": status.as_u16()}})
     }

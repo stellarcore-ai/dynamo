@@ -3535,7 +3535,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Reje
     }
 }
 
-/// A two-worker routing host wired to a caller-supplied dispatch, for driving migration
+/// A routing host wired to a caller-supplied dispatch, for driving migration
 /// end to end by choosing what the first worker answers with.
 struct MigrationHarness {
     runtime: Runtime,
@@ -3547,7 +3547,8 @@ struct MigrationHarness {
     _drts: Vec<DistributedRuntime>,
 }
 
-async fn two_worker_migration_harness(
+async fn migration_harness(
+    worker_count: usize,
     namespace: &str,
     dispatch: Arc<dyn StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>>,
     classifier: Option<RecordingClassifier>,
@@ -3572,8 +3573,6 @@ async fn two_worker_migration_harness(
     let runtime = Runtime::from_current().unwrap();
     let store = tempfile::tempdir().unwrap();
     let router_drt = shared_drt(runtime.clone(), store.path()).await;
-    let first_worker_drt = shared_drt(runtime.clone(), store.path()).await;
-    let second_worker_drt = shared_drt(runtime.clone(), store.path()).await;
     let endpoint_for = |drt: &DistributedRuntime| {
         drt.namespace(namespace.to_string())
             .unwrap()
@@ -3581,37 +3580,35 @@ async fn two_worker_migration_harness(
             .unwrap()
             .endpoint("generate")
     };
-    let first_worker_endpoint = endpoint_for(&first_worker_drt);
-    let second_worker_endpoint = endpoint_for(&second_worker_drt);
-    first_worker_endpoint
-        .register_endpoint_instance()
-        .await
-        .unwrap();
-    second_worker_endpoint
-        .register_endpoint_instance()
-        .await
-        .unwrap();
-
     let endpoint = endpoint_for(&router_drt);
+    let mut drts = vec![router_drt];
+    for _ in 0..worker_count {
+        let worker = shared_drt(runtime.clone(), store.path()).await;
+        endpoint_for(&worker)
+            .register_endpoint_instance()
+            .await
+            .unwrap();
+        drts.push(worker);
+    }
     let client = endpoint.client().await.unwrap();
     let load_context = test_load_context(&client).await;
     let instances = tokio::time::timeout(Duration::from_secs(5), async {
         let mut source = client.instance_source.as_ref().clone();
         loop {
             let instances = source.borrow_and_update().clone();
-            if instances.len() == 2 {
+            if instances.len() == worker_count {
                 return instances;
             }
             source.changed().await.unwrap();
         }
     })
     .await
-    .expect("both workers must be discovered");
+    .expect("all workers must be discovered");
     let registered_ids = instances
         .into_iter()
         .map(|instance| instance.id())
         .collect::<HashSet<_>>();
-    assert_eq!(registered_ids.len(), 2);
+    assert_eq!(registered_ids.len(), worker_count);
 
     let workers = registered_ids
         .iter()
@@ -3665,7 +3662,7 @@ async fn two_worker_migration_harness(
         engine,
         registered_ids,
         _store: store,
-        _drts: vec![router_drt, first_worker_drt, second_worker_drt],
+        _drts: drts,
     }
 }
 
@@ -3673,8 +3670,7 @@ async fn two_worker_migration_harness(
 #[serial_test::serial]
 async fn worker_overload_stream_migration_releases_and_reselects() {
     let dispatch = Arc::new(RejectFirstDispatch::default());
-    let harness =
-        two_worker_migration_harness("worker-overload-migration", dispatch.clone(), None).await;
+    let harness = migration_harness(2, "worker-overload-migration", dispatch.clone(), None).await;
     let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
 
     let responses: Vec<_> = migration
@@ -3717,7 +3713,8 @@ async fn stream_migration_retry_continues_one_classifier_lifecycle() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
     let dispatch = Arc::new(RejectFirstDispatch::default());
-    let harness = two_worker_migration_harness(
+    let harness = migration_harness(
+        2,
         "stream-migration-classifier-lifecycle",
         dispatch.clone(),
         Some(RecordingClassifier {
@@ -3889,7 +3886,8 @@ async fn pinned_request_stream_failure_aborts_parked_lifecycle_with_cause() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
     let dispatch = Arc::new(RejectFirstDispatch::default());
-    let harness = two_worker_migration_harness(
+    let harness = migration_harness(
+        2,
         "pinned-stream-failure-classifier-lifecycle",
         dispatch.clone(),
         Some(RecordingClassifier {
@@ -3935,16 +3933,15 @@ async fn pinned_request_stream_failure_aborts_parked_lifecycle_with_cause() {
     harness.runtime.shutdown();
 }
 
-/// Every attempt fails in-stream with a migratable worker error.
-#[derive(Default)]
-struct AlwaysOverloadedDispatch {
+/// Fails every attempt either at dispatch or in its response stream.
+struct FailingWorkerDispatch {
+    fail_before_stream: bool,
+    error: DynamoError,
     attempts: Mutex<Vec<u64>>,
 }
 
 #[async_trait]
-impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
-    for AlwaysOverloadedDispatch
-{
+impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for FailingWorkerDispatch {
     async fn generate(
         &self,
         request: SingleIn<AddressedRequest<PreprocessedRequest>>,
@@ -3955,17 +3952,15 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             .lock()
             .unwrap()
             .push(instance.expect("selected worker instance").id());
+        if self.fail_before_stream {
+            return Err(self.error.clone().into());
+        }
         let output = Annotated {
             data: None,
             id: None,
             event: Some("error".to_string()),
             comment: None,
-            error: Some(
-                DynamoError::builder()
-                    .error_type(ErrorType::WorkerOverloaded)
-                    .message("selected worker is overloaded")
-                    .build(),
-            ),
+            error: Some(self.error.clone()),
         };
         Ok(ResponseStream::new(
             Box::pin(stream::once(async move { output })),
@@ -3985,11 +3980,78 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
 
 #[tokio::test]
 #[serial_test::serial]
+async fn migration_preserves_the_only_eligible_workers_refusal() {
+    use crate::http::service::{ErrorMessage, error::overload_status_code};
+    use axum::{http::StatusCode, response::IntoResponse};
+    use dynamo_runtime::error::ErrorReason;
+
+    for (kind, reason, expected) in [
+        (
+            ErrorType::CapacityExhausted,
+            "capacity.worker_overloaded",
+            ErrorType::CapacityExhausted,
+        ),
+        (
+            ErrorType::WorkerUnavailable,
+            "backend.worker_unavailable",
+            ErrorType::Unavailable,
+        ),
+    ] {
+        let dispatch = Arc::new(FailingWorkerDispatch {
+            fail_before_stream: true,
+            error: DynamoError::builder()
+                .class(kind)
+                .reason(ErrorReason::new(reason).unwrap())
+                .build(),
+            attempts: Mutex::default(),
+        });
+        let harness =
+            migration_harness(1, "single-eligible-migration", dispatch.clone(), None).await;
+        let worker = *harness.registered_ids.iter().next().unwrap();
+        let migration = Migration::new(3, None, "test".to_string(), Arc::new(Metrics::new()));
+        let error = match migration
+            .generate(Context::new(request()), harness.engine.clone())
+            .await
+        {
+            Ok(mut stream) => stream.next().await.unwrap().error.unwrap(),
+            Err(error) => error.downcast::<DynamoError>().unwrap(),
+        };
+        assert_eq!(error.class(), expected, "{error:#}");
+        let response = ErrorMessage::from_anyhow(error.into(), "dispatch failed").into_response();
+        let overloaded = expected == ErrorType::CapacityExhausted;
+        assert_eq!(
+            response.status(),
+            if overloaded {
+                overload_status_code()
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            overloaded
+        );
+        assert_eq!(dispatch.attempts.lock().unwrap().as_slice(), &[worker]);
+        harness.runtime.shutdown();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn exhausted_migration_aborts_parked_lifecycle_with_worker_failure() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();
-    let dispatch = Arc::new(AlwaysOverloadedDispatch::default());
-    let harness = two_worker_migration_harness(
+    let dispatch = Arc::new(FailingWorkerDispatch {
+        fail_before_stream: false,
+        error: DynamoError::builder()
+            .error_type(ErrorType::WorkerOverloaded)
+            .build(),
+        attempts: Mutex::default(),
+    });
+    let harness = migration_harness(
+        2,
         "exhausted-migration-classifier-lifecycle",
         dispatch.clone(),
         Some(RecordingClassifier {
@@ -4101,8 +4163,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
 #[serial_test::serial]
 async fn engine_shutdown_after_cancel_frame_migrates_and_reselects() {
     let dispatch = Arc::new(ShutdownAfterCancelDispatch::default());
-    let harness =
-        two_worker_migration_harness("engine-shutdown-migration", dispatch.clone(), None).await;
+    let harness = migration_harness(2, "engine-shutdown-migration", dispatch.clone(), None).await;
     let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
 
     let responses: Vec<_> = migration

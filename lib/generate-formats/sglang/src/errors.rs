@@ -33,11 +33,7 @@ pub(super) fn classify(
     if request_deadline_exceeded(error) {
         WorkerError::new(ErrorType::Cancelled, cancelled, "request deadline exceeded")
     } else if request_was_rejected(error) {
-        WorkerError::new(
-            ErrorType::Overload,
-            StatusCode::SERVICE_UNAVAILABLE,
-            SanitizedError::Overloaded,
-        )
+        WorkerError::overloaded(SanitizedError::Overloaded)
     } else if request_was_unavailable(error) {
         WorkerError::new(
             ErrorType::Unavailable,

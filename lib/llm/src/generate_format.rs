@@ -209,6 +209,12 @@ pub trait GenerateFormat: Send + Sync + 'static {
         WorkerError::dispatch(error, None)
     }
 
+    /// Format a worker failure with its semantic kind, even when different
+    /// failures share the same configured HTTP status.
+    fn worker_error_body(&self, error: &WorkerError) -> Value {
+        self.error_body(error.status, &error.message)
+    }
+
     /// The body of a failed response.
     fn error_body(&self, _status: StatusCode, message: &str) -> Value {
         json!({"error": {"message": message}})

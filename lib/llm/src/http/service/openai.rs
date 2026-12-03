@@ -7549,6 +7549,66 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_migration_exposes_capacity_and_preserves_outages() {
+        use crate::protocols::common::preprocessor::MigrationState;
+        use dynamo_runtime::error::{DynamoError, ErrorReason, ErrorType};
+
+        for (kind, reason, overloaded) in [
+            (
+                ErrorType::CapacityExhausted,
+                "capacity.worker_overloaded",
+                true,
+            ),
+            (ErrorType::CapacityExhausted, "capacity.exhausted", true),
+            (
+                ErrorType::ResourceExhausted,
+                "capacity.worker_overloaded",
+                true,
+            ),
+            (
+                ErrorType::WorkerOverloaded,
+                "capacity.worker_overloaded",
+                true,
+            ),
+            (
+                ErrorType::WorkerUnavailable,
+                "backend.worker_unavailable",
+                false,
+            ),
+            (ErrorType::Unavailable, "backend.unavailable", false),
+        ] {
+            let failure = DynamoError::builder()
+                .class(kind)
+                .reason(ErrorReason::new(reason).unwrap())
+                .build();
+            let wrapped = DynamoError::builder()
+                .error_type(ErrorType::CannotConnect)
+                .cause(failure)
+                .build();
+            let migration = MigrationState::default();
+            migration.record_failure(7, Some(wrapped));
+            let error = migration.exhausted_error().unwrap();
+            let response =
+                ErrorMessage::from_anyhow(error.into(), BACKUP_ERROR_MESSAGE).into_response();
+            assert_eq!(
+                response.status(),
+                if overloaded {
+                    overload_status_code()
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                "{kind:?}/{reason}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                overloaded
+            );
+        }
+    }
+
+    #[test]
     fn backend_overload_reports_overload_status_not_worker_status() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 

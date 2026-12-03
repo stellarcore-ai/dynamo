@@ -98,11 +98,7 @@ fn classify_prefill_dispatch_error(
     ) || match_error_chain(error, &[ErrorType::Cancelled], &[])
     {
         PrefillDispatchErrorClass::Cancelled
-    } else if match_error_chain(
-        error,
-        &[ErrorType::ResourceExhausted, ErrorType::WorkerOverloaded],
-        &[],
-    ) {
+    } else if dynamo_runtime::error::is_capacity_exhausted(error) {
         PrefillDispatchErrorClass::AtCapacity
     } else {
         PrefillDispatchErrorClass::Failed

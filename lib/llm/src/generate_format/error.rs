@@ -28,6 +28,15 @@ impl WorkerError {
         }
     }
 
+    /// A capacity rejection uses the configured status in every response phase.
+    pub fn overloaded(message: impl ToString) -> Self {
+        Self::new(
+            ErrorType::Overload,
+            crate::http::service::error::overload_status_code(),
+            message,
+        )
+    }
+
     /// Public validation detail from the canonical error chain, with private
     /// diagnostics redacted. Used by formats following the OpenAI policy.
     pub fn canonical_invalid_request_message(
@@ -60,11 +69,7 @@ impl WorkerError {
                 "request was cancelled",
             )
         } else if request_was_rejected(error) {
-            Self::new(
-                ErrorType::Overload,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "engine rejected the request",
-            )
+            Self::overloaded("engine rejected the request")
         } else if request_was_unavailable(error) {
             Self::new(
                 ErrorType::Unavailable,

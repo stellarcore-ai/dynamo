@@ -36,6 +36,7 @@ use super::openai::{
 use super::{RouteDoc, service_v2};
 use crate::generate_format::{
     Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
+    WorkerError,
 };
 use crate::protocols::Annotated;
 use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
@@ -89,6 +90,11 @@ fn error_response(format: &SharedFormat, status: StatusCode, message: &str) -> R
     (status, Json(format.error_body(status, message))).into_response()
 }
 
+fn worker_error_response(format: &SharedFormat, error: &WorkerError) -> Response {
+    let response = (error.status, Json(format.worker_error_body(error))).into_response();
+    super::error::with_retry_after(response, error.kind == ErrorType::Overload)
+}
+
 fn client_error(format: &SharedFormat, error: ClientError) -> Response {
     error
         .response
@@ -100,12 +106,9 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let crate::generate_format::WorkerError {
-        kind: error_type,
-        status,
-        message,
-    } = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
-    (error_type, format.error_body(status, &message).to_string())
+    let error = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
+    let body = format.worker_error_body(&error).to_string();
+    (error.kind, body)
 }
 
 fn adapt_openai_error(format: &SharedFormat, response: super::openai::ErrorResponse) -> Response {
@@ -498,30 +501,29 @@ impl Dispatch {
         let stream = match generate_result {
             Ok(stream) => stream,
             Err(error) => {
-                let crate::generate_format::WorkerError {
-                    kind: mut error_type,
-                    status,
-                    message,
-                } = format.worker_error(error.as_ref(), ErrorPhase::Dispatch);
-                if request_context.is_killed() || status == CANCELLED {
+                let failure = format.worker_error(error.as_ref(), ErrorPhase::Dispatch);
+                if request_context.is_killed()
+                    || (failure.kind != ErrorType::Overload && failure.status == CANCELLED)
+                {
                     return cancelled(&mut inflight_guard);
                 }
-                let is_overload = error_type == ErrorType::Overload;
-                if is_overload {
+                let response = worker_error_response(&format, &failure);
+                let error_type = if failure.kind == ErrorType::Overload {
                     // Pre-stream rejections count as unavailable, with a rejection metric.
-                    error_type = ErrorType::Unavailable;
                     state
                         .metrics_clone()
                         .inc_rejection(&model, super::metrics::Endpoint::Generate);
-                }
+                    ErrorType::Unavailable
+                } else {
+                    failure.kind
+                };
                 if error_type == ErrorType::Internal {
                     tracing::error!(%request_id, error = %format!("{error:#}"), "generate engine call failed");
                 } else {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
                 }
                 inflight_guard.mark_error(error_type);
-                let response = error_response(&format, status, &message);
-                return super::error::with_retry_after(response, is_overload);
+                return response;
             }
         };
 
@@ -548,23 +550,18 @@ impl Dispatch {
                     Json(response).into_response()
                 }
                 Some(Err(error)) => {
-                    let crate::generate_format::WorkerError {
-                        kind: error_type,
-                        status,
-                        message,
-                    } = format.worker_error(
+                    let failure = format.worker_error(
                         &error,
                         ErrorPhase::Stream {
                             cancelled: request_context.is_killed() || engine_context.is_killed(),
                         },
                     );
-                    if error_type == ErrorType::Internal {
+                    if failure.kind == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
-                    let is_overload = error_type == ErrorType::Overload;
-                    inflight_guard.mark_error(error_type);
-                    let response = error_response(&format, status, &message);
-                    super::error::with_retry_after(response, is_overload)
+                    let response = worker_error_response(&format, &failure);
+                    inflight_guard.mark_error(failure.kind);
+                    response
                 }
                 _ => cancelled(&mut inflight_guard),
             };

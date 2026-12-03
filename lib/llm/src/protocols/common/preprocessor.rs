@@ -14,7 +14,7 @@ use dynamo_kv_router::{
     protocols::{BlockExtraInfo, RoutingConstraints, WorkerId},
     scheduling::RequestLifecycle,
 };
-use dynamo_runtime::error::{DynamoError, ErrorType, match_error_chain};
+use dynamo_runtime::error::{DynamoError, ErrorType, is_capacity_exhausted};
 use serde::{Deserialize, Serialize};
 
 use uuid::Uuid;
@@ -174,11 +174,7 @@ impl MigrationState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_error
             .clone()?;
-        let (error_type, message) = if match_error_chain(
-            &last_error,
-            &[ErrorType::WorkerOverloaded],
-            &[ErrorType::ResourceExhausted],
-        ) {
+        let (error_type, message) = if is_capacity_exhausted(&last_error) {
             (
                 ErrorType::ResourceExhausted,
                 "all eligible workers rejected the request as overloaded",

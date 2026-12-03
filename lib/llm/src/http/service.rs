@@ -49,6 +49,8 @@ pub use frontend_extension::{
     validate_extension_route_path,
 };
 pub use metrics::Metrics;
+#[cfg(test)]
+pub(crate) use openai::ErrorMessage;
 
 use crate::{
     preprocessor::OpenAIPreprocessor,

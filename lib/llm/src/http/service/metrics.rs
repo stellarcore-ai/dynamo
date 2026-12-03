@@ -77,17 +77,7 @@ pub(crate) fn record_failure(error: &DynamoError) {
     record_failure_into(&DYNAM_FAILURES_TOTAL, error);
 }
 
-/// Check whether an error chain indicates the request was rejected.
-pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
-    // Both overload flavors are client-visible rejections (HTTP 529). They differ
-    // only in whether migration may retry elsewhere.
-    const REJECTION: &[DynamoErrorType] = &[
-        DynamoErrorType::ResourceExhausted,
-        DynamoErrorType::WorkerOverloaded,
-    ];
-    const NON_REJECTION: &[DynamoErrorType] = &[];
-    dynamo_runtime::error::match_error_chain(err, REJECTION, NON_REJECTION)
-}
+pub use dynamo_runtime::error::is_capacity_exhausted as request_was_rejected;
 
 /// User-facing body for a request whose caller-supplied deadline elapsed
 /// before dispatch; shared by every HTTP surface so the wording stays uniform.
