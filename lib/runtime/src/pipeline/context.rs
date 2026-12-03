@@ -315,6 +315,14 @@ impl AsyncEngineContext for StreamContext {
         self.controller.stop_generating();
     }
 
+    fn stop_after_local_completion(&self) {
+        self.controller.stop_after_local_completion();
+    }
+
+    fn locally_completed(&self) -> bool {
+        self.controller.locally_completed()
+    }
+
     fn is_stopped(&self) -> bool {
         self.controller.is_stopped()
     }
@@ -359,6 +367,7 @@ use tokio::sync::watch::{Receiver, Sender, channel};
 #[derive(Debug, Eq, PartialEq)]
 enum State {
     Live,
+    LocallyCompleted,
     Stopped,
     Killed,
 }
@@ -446,6 +455,26 @@ impl AsyncEngineContext for Controller {
         loop {
             if *rx.borrow_and_update() == State::Killed || rx.changed().await.is_err() {
                 return;
+            }
+        }
+    }
+
+    fn locally_completed(&self) -> bool {
+        *self.rx.borrow() == State::LocallyCompleted
+    }
+
+    fn stop_after_local_completion(&self) {
+        let completed = self.tx.send_if_modified(|state| {
+            if *state != State::Live {
+                return false;
+            }
+            *state = State::LocallyCompleted;
+            true
+        });
+        if completed {
+            let children = self.child_context.lock().unwrap().clone();
+            for child in children {
+                child.stop_after_local_completion();
             }
         }
     }

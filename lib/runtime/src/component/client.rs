@@ -3,7 +3,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -275,8 +278,7 @@ impl RoutingInstances {
         )
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    fn override_routable_ids(&self, routable_ids: Vec<u64>) -> Self {
+    fn with_routable_ids(&self, routable_ids: Vec<u64>) -> Self {
         // Route through from_parts so `free_ids` is recomputed from the new
         // routable set instead of carrying the stale value forward.
         Self::from_parts(
@@ -358,10 +360,21 @@ impl RoutingInstances {
 }
 
 #[derive(Debug)]
+enum DeadlineState {
+    Counting(u32),
+    Inhibited,
+    ReadyToProbe,
+    // The dispatch future, then the returned stream, owns the strong reference.
+    Probing(Weak<()>),
+}
+
+#[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
     // This mutex serializes streak changes with routing snapshot updates.
-    deadline_streaks: StdMutex<HashMap<u64, u32>>,
+    deadline_streaks: StdMutex<HashMap<u64, DeadlineState>>,
+    // Skip the recovery mutex on dispatch while every worker is healthy.
+    recovery_pending: AtomicBool,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
 }
 
@@ -374,6 +387,7 @@ impl RoutingInstancesState {
             Self {
                 snapshot: ArcSwap::from_pointee(snapshot),
                 deadline_streaks: StdMutex::new(HashMap::new()),
+                recovery_pending: AtomicBool::new(false),
                 instance_avail_tx,
             },
             instance_avail_rx,
@@ -409,7 +423,10 @@ impl RoutingInstancesState {
 
     fn update(
         &self,
-        update: impl FnOnce(&RoutingInstances, &mut HashMap<u64, u32>) -> Option<RoutingInstances>,
+        update: impl FnOnce(
+            &RoutingInstances,
+            &mut HashMap<u64, DeadlineState>,
+        ) -> Option<RoutingInstances>,
         publish_routable_ids: bool,
     ) -> Arc<RoutingInstances> {
         let mut streaks = self.deadline_streaks.lock().unwrap();
@@ -434,19 +451,72 @@ impl RoutingInstancesState {
                 if !current.routable_id_set.contains(&instance_id) {
                     return None;
                 }
-                let count = streaks.entry(instance_id).or_default();
-                *count = count.saturating_add(1);
-                if *count < threshold {
+                let entry = streaks
+                    .entry(instance_id)
+                    .or_insert(DeadlineState::Counting(0));
+                let count = match entry {
+                    DeadlineState::Counting(count) => count.saturating_add(1),
+                    _ => threshold,
+                };
+                if count < threshold {
+                    *entry = DeadlineState::Counting(count);
                     return None;
                 }
+                *entry = DeadlineState::Inhibited;
+                self.recovery_pending.store(true, Ordering::Release);
                 tracing::warn!(
                     instance_id,
-                    consecutive_deadlines = *count,
+                    consecutive_deadlines = count,
                     threshold,
                     routing_event = "worker_inhibited",
                     "inhibiting worker after repeated request deadlines"
                 );
                 Some(current.report_instance_down(instance_id))
+            },
+            true,
+        );
+    }
+
+    fn begin_deadline_probe(&self, id: u64) -> Result<Option<Arc<()>>> {
+        if !self.recovery_pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut result = Ok(None);
+        self.update(
+            |current, streaks| {
+                let state = streaks.get_mut(&id)?;
+                match state {
+                    DeadlineState::Counting(_) => None,
+                    DeadlineState::ReadyToProbe if current.routable_id_set.contains(&id) => {
+                        let permit = Arc::new(());
+                        *state = DeadlineState::Probing(Arc::downgrade(&permit));
+                        result = Ok(Some(permit));
+                        Some(current.report_instance_down(id))
+                    }
+                    _ => {
+                        result = Err(crate::error::DynamoError::builder()
+                            .class(crate::error::ErrorClass::Unavailable)
+                            .message("Worker is recovering from repeated request deadlines")
+                            .build()
+                            .into());
+                        None
+                    }
+                }
+            },
+            true,
+        );
+        result
+    }
+
+    fn record_success(&self, id: u64) {
+        self.update(
+            |current, streaks| match streaks.remove(&id)? {
+                DeadlineState::Probing(_) if current.discovered_ids.binary_search(&id).is_ok() => {
+                    let mut ids = current.routable_ids.clone();
+                    ids.push(id);
+                    Some(current.with_routable_ids(ids))
+                }
+                _ => None,
             },
             true,
         );
@@ -543,8 +613,39 @@ impl RoutingInstancesState {
         self.update(
             move |current, streaks| {
                 let next = current.reconcile_discovered(discovered_ids);
-                streaks.retain(|id, _| next.discovered_ids.binary_search(id).is_ok());
-                Some(next)
+                // A live probe stays hidden across ticks. A failed or dropped probe
+                // becomes eligible for exactly one new attempt at the next tick.
+                streaks.retain(|id, state| {
+                    if next.discovered_ids.binary_search(id).is_err() {
+                        return false;
+                    }
+                    match state {
+                        DeadlineState::Counting(_) => {}
+                        DeadlineState::Probing(probe) if probe.strong_count() != 0 => {}
+                        _ => *state = DeadlineState::ReadyToProbe,
+                    }
+                    true
+                });
+                self.recovery_pending.store(
+                    streaks
+                        .values()
+                        .any(|state| !matches!(state, DeadlineState::Counting(_))),
+                    Ordering::Release,
+                );
+                if streaks
+                    .values()
+                    .any(|s| matches!(s, DeadlineState::Probing(_)))
+                {
+                    let ids = next
+                        .routable_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !matches!(streaks.get(id), Some(DeadlineState::Probing(_))))
+                        .collect();
+                    Some(next.with_routable_ids(ids))
+                } else {
+                    Some(next)
+                }
             },
             true,
         )
@@ -552,10 +653,7 @@ impl RoutingInstancesState {
 
     #[cfg(any(test, feature = "testing"))]
     fn override_routable_ids(&self, ids: Vec<u64>) {
-        self.update(
-            move |current, _| Some(current.override_routable_ids(ids)),
-            true,
-        );
+        self.update(move |current, _| Some(current.with_routable_ids(ids)), true);
     }
 }
 
@@ -871,6 +969,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn begin_deadline_probe(&self, id: u64) -> Result<Option<Arc<()>>> {
+        if self.reconcile_interval.is_zero() || *WORKER_DEADLINE_THRESHOLD == 0 {
+            return Ok(None);
+        }
+        self.routing_instances.begin_deadline_probe(id)
+    }
+
     pub(crate) fn record_request_deadline(&self, instance_id: u64) {
         if !self.reconcile_interval.is_zero() {
             self.routing_instances
@@ -880,11 +985,7 @@ impl Client {
 
     pub(crate) fn record_request_success(&self, instance_id: u64) {
         if !self.reconcile_interval.is_zero() && *WORKER_DEADLINE_THRESHOLD != 0 {
-            self.routing_instances
-                .deadline_streaks
-                .lock()
-                .unwrap()
-                .remove(&instance_id);
+            self.routing_instances.record_success(instance_id);
         }
     }
 

@@ -164,6 +164,10 @@ where
         }
     }
 
+    fn carries_response_data(&self) -> bool {
+        self.data.is_some() && !self.is_event()
+    }
+
     fn err(&self) -> Option<DynamoError> {
         self.cloned_error()
     }
@@ -178,6 +182,9 @@ mod tests {
         let annotated = Annotated::from_data("Test data".to_string());
         assert!(annotated.err().is_none());
         assert!(annotated.is_ok());
+        assert!(annotated.carries_response_data());
+        let annotation = Annotated::<String>::from_annotation("progress", &1).unwrap();
+        assert!(!annotation.carries_response_data());
 
         let annotated = Annotated::<String>::from_error("Test error 2".to_string());
         assert!(annotated.err().is_some());

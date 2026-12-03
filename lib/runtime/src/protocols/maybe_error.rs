@@ -51,6 +51,11 @@ pub trait MaybeError {
     /// Returns `Some(DynamoError)` if this instance represents an error, `None` otherwise.
     fn err(&self) -> Option<DynamoError>;
 
+    /// Whether this item carries response data rather than a stream-control event.
+    fn carries_response_data(&self) -> bool {
+        true
+    }
+
     /// Check if the current instance represents a success.
     fn is_ok(&self) -> bool {
         !self.is_err()

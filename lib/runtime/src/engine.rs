@@ -147,6 +147,16 @@ pub trait AsyncEngineContext: Send + Sync + Debug {
     /// called after `kill()`.
     fn stop_generating(&self);
 
+    /// Stop the producer after the consumer has satisfied its local generation condition.
+    fn stop_after_local_completion(&self) {
+        self.stop_generating();
+    }
+
+    /// Whether this context stopped because a successful local condition was reached.
+    fn locally_completed(&self) -> bool {
+        false
+    }
+
     /// See [`AsyncEngineContext::stop_generating`].
     fn stop(&self);
 

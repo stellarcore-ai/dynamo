@@ -70,6 +70,7 @@ struct DecoderUnfoldState {
     stream: ManyOut<ExecutionOutputStream>,
     decoders: HashMap<u32, Decoder>,
     finished_choices: HashSet<u32>,
+    failed_choice: bool,
     validate_engine_decode: bool,
     no_stop_trim: bool,
     retain_model_stop_token_text: bool,
@@ -222,6 +223,7 @@ impl Backend {
             stream,
             decoders,
             finished_choices: HashSet::new(),
+            failed_choice: false,
             validate_engine_decode: self.validate_engine_decode,
             no_stop_trim: params.no_stop_trim,
             retain_model_stop_token_text: params.retain_model_stop_token_text,
@@ -298,9 +300,14 @@ impl
                         // after a real error, the same hardening already applied to decode
                         // errors and the decoded-text bypass path.
                         if output.is_error() {
+                            state.failed_choice = true;
                             state.finished_choices.extend(state.decoders.keys().copied());
                         }
                         return Some((output, state));
+                    }
+
+                    if output.data.as_ref().is_some_and(|data| matches!(data.finish_reason, Some(FinishReason::Error(_) | FinishReason::Cancelled))) {
+                        state.failed_choice = true;
                     }
 
                     // Top-logprob text is independent of the selected token text. An engine may
@@ -419,6 +426,7 @@ impl
                                         }
                                     }
                                     Err(error) => {
+                                        state.failed_choice = true;
                                         data.finish_reason = Some(FinishReason::Error(
                                             format!("decode error: {error}")
                                         ));
@@ -450,6 +458,7 @@ impl
                     let decoders_count = state.decoders.len();
 
                     let Some(decoder) = state.decoders.get_mut(&choice_idx) else {
+                        state.failed_choice = true;
                         tracing::error!(
                             "engine emitted choice index {choice_idx}, but only {decoders_count} choices were requested"
                         );
@@ -477,6 +486,7 @@ impl
                     let result = match result {
                         Ok(result) => result,
                         Err(e) => {
+                            state.failed_choice = true;
                             tracing::error!("Failed to process token_ids for choice {choice_idx}: {e}");
                             state.finished_choices.insert(choice_idx);
                             if state.finished_choices.len() >= decoders_count {
@@ -511,7 +521,11 @@ impl
                     if finish_reason.is_some() && data.finish_reason.is_none() {
                         state.finished_choices.insert(choice_idx);
                         if state.finished_choices.len() >= decoders_count {
-                            state.stream.context().stop_generating();
+                            if state.failed_choice {
+                                state.stream.context().stop_generating();
+                            } else {
+                                state.stream.context().stop_after_local_completion();
+                            }
                             state.finished = true;
                         }
                     }
@@ -1921,7 +1935,9 @@ mod tests {
         let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
             .await
             .expect("backend generation succeeds");
+        let context = stream.context();
         let mut outputs = stream.collect::<Vec<_>>().await;
+        assert!(context.locally_completed());
         assert_eq!(
             outputs.len(),
             2,

@@ -30,11 +30,11 @@ mod ports;
 mod scripted_chat_engine;
 
 #[tokio::test]
-async fn alternating_success_resets_deadlines_and_a_stalled_only_worker_returns_503() {
+async fn default_deadline_threshold_and_successful_recovery_over_http() {
     // Isolated integration-test binary: keep the reconciliation tick out of the assertion.
     temp_env::async_with_vars(
         [
-            ("DYN_RUNTIME_WORKER_DEADLINE_THRESHOLD", Some("2")),
+            ("DYN_RUNTIME_WORKER_DEADLINE_THRESHOLD", None),
             ("DYN_RUNTIME_INHIBITED_DURATION_SECS", Some("3600")),
         ],
         async {
@@ -62,6 +62,11 @@ async fn alternating_success_resets_deadlines_and_a_stalled_only_worker_returns_
                 success(),
                 Err(deadline().into()),
                 Ok(vec![chunk("partial", None), failed()]),
+                Err(deadline().into()), // third consecutive deadline
+                Err(deadline().into()), // first recovery probe
+                success(),              // next recovery probe
+                Err(deadline().into()),
+                Err(deadline().into()),
                 success(),
             ]));
             let runtime = Runtime::from_current().unwrap();
@@ -84,8 +89,9 @@ async fn alternating_success_resets_deadlines_and_a_stalled_only_worker_returns_
                 .await
                 .unwrap()
                 .unwrap();
+            let worker_id = client.instance_ids_avail()[0];
             let router = PushRouter::from_client_with_options(
-                client,
+                client.clone(),
                 RouterMode::RoundRobin,
                 push_router_options(),
             )
@@ -112,7 +118,7 @@ async fn alternating_success_resets_deadlines_and_a_stalled_only_worker_returns_
                 .timeout(Duration::from_secs(3))
                 .build()
                 .unwrap();
-            for status in [504, 200, 504, 200, 504, 504, 503] {
+            let check = async |status: u16| {
                 let response = caller
                     .post(&url)
                     .json(&json!({"model":"test","messages":[{"role":"user","content":"hi"}]}))
@@ -121,8 +127,18 @@ async fn alternating_success_resets_deadlines_and_a_stalled_only_worker_returns_
                     .unwrap();
                 let code = response.status().as_u16();
                 assert_eq!(code, status, "{}", response.text().await.unwrap());
+            };
+            for status in [504, 200, 504, 200, 504, 504, 504, 503] {
+                check(status).await;
             }
-            assert_eq!(engine.take_requests().await.len(), 6);
+            client.override_discovered_instances(vec![worker_id]);
+            check(504).await;
+            check(503).await;
+            client.override_discovered_instances(vec![worker_id]);
+            for status in [200, 504, 504, 200] {
+                check(status).await;
+            }
+            assert_eq!(engine.take_requests().await.len(), 12);
             cancel.cancel();
             service.await.unwrap().unwrap();
             runtime.shutdown();

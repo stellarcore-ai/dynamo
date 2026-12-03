@@ -37,6 +37,28 @@ use std::{
 use tokio_stream::StreamExt;
 use tracing::Instrument;
 
+// The decoder can finish on a local stop token and drop its input without polling EOF.
+struct WorkerResponseCompletion {
+    client: Client,
+    id: u64,
+    context: Arc<dyn AsyncEngineContext>,
+    saw_data: bool,
+    failed: bool,
+    eof: bool,
+}
+
+impl Drop for WorkerResponseCompletion {
+    fn drop(&mut self) {
+        if self.saw_data
+            && !self.failed
+            && !self.context.is_killed()
+            && (self.context.locally_completed() || (self.eof && !self.context.is_stopped()))
+        {
+            self.client.record_request_success(self.id);
+        }
+    }
+}
+
 /// The stable reason of a worker's overload refusal.
 ///
 /// Across the request plane a refusal keeps its semantic class and reason but
@@ -1728,6 +1750,7 @@ where
                 return Err(error);
             }
         };
+        let probe = self.begin_deadline_probe(instance_id, &route_span)?;
         let establish_timeout = self
             .establish_timeout
             .filter(|_| self.fault_detection_enabled);
@@ -1746,7 +1769,7 @@ where
             .generate(request)
             .instrument(route_span.clone())
             .await;
-        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span, probe)?;
         Ok((metadata, stream))
     }
 
@@ -1882,6 +1905,19 @@ where
         }
     }
 
+    fn begin_deadline_probe(
+        &self,
+        instance_id: u64,
+        span: &tracing::Span,
+    ) -> anyhow::Result<Option<Arc<()>>> {
+        if !self.fault_detection_enabled {
+            return Ok(None);
+        }
+        self.client
+            .begin_deadline_probe(instance_id)
+            .inspect_err(|err| record_route_error(span, err.as_ref()))
+    }
+
     /// Wrap a dispatched stream with fault detection + inactivity timeout.
     /// `is_inhibited` errors trigger `report_instance_down`; the timeout
     /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
@@ -1891,6 +1927,7 @@ where
         stream: anyhow::Result<ManyOut<U>>,
         instance_id: u64,
         route_span: tracing::Span,
+        probe: Option<Arc<()>>,
     ) -> anyhow::Result<ManyOut<U>> {
         let stream = match stream {
             Ok(stream) => stream,
@@ -1947,25 +1984,24 @@ where
         let client_for_timeout = self.client.clone();
         let response_ctx = engine_ctx.clone();
         let stream = async_stream::stream! {
+            let _probe = probe;
             let mut stream = stream;
-            let mut received_item = false;
-            let mut failed = false;
+            let mut outcome = WorkerResponseCompletion {
+                client, id: instance_id, context: response_ctx, saw_data: false, failed: false, eof: false,
+            };
             while let Some(item) = stream.next().await {
-                received_item = true;
+                outcome.saw_data |= item.carries_response_data();
                 if let Some(err) = item.err() {
-                    if !failed && find_worker_error(&err, DynamoError::is_request_deadline).is_some() {
-                        client.record_request_deadline(instance_id);
+                    if !outcome.failed && find_worker_error(&err, DynamoError::is_request_deadline).is_some() {
+                        outcome.client.record_request_deadline(instance_id);
                     } else if is_inhibited(&err) {
-                        client.report_instance_down(instance_id);
+                        outcome.client.report_instance_down(instance_id);
                     }
-                    failed = true;
+                    outcome.failed = true;
                 }
                 yield item;
             }
-            // A partial chunk, a dropped stream or empty EOF does not prove success.
-            if received_item && !failed && !response_ctx.is_stopped() && !response_ctx.is_killed() {
-                client.record_request_success(instance_id);
-            }
+            outcome.eof = true;
         };
 
         let stream: Pin<Box<dyn Stream<Item = U> + Send>> =
@@ -2081,6 +2117,7 @@ where
             return Err(error);
         }
 
+        let probe = self.begin_deadline_probe(instance_id, &route_span)?;
         STAGE_DURATION_SECONDS
             .with_label_values(&[STAGE_ROUTE])
             .observe(route_start.elapsed().as_secs_f64());
@@ -2091,7 +2128,7 @@ where
             .generate_bidirectional(instance, address, input)
             .instrument(route_span.clone())
             .await;
-        self.wrap_with_fault_detection(stream, instance_id, route_span)
+        self.wrap_with_fault_detection(stream, instance_id, route_span, probe)
     }
 }
 
@@ -2604,7 +2641,7 @@ mod tests {
                 Arc::new(Controller::default()),
             );
             let mut stream = router
-                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none())
+                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none(), None)
                 .unwrap();
             assert!(stream.next().await.unwrap().err().is_some());
             assert_eq!(
@@ -2706,6 +2743,7 @@ mod tests {
                     Err(admission_refusal(dp_rank).into()),
                     instance_id,
                     tracing::Span::none(),
+                    None,
                 )
                 .expect_err("the refusal propagates");
             assert!(
@@ -2750,6 +2788,7 @@ mod tests {
             Err(connection_failure.into()),
             instance_id,
             tracing::Span::none(),
+            None,
         );
         assert!(
             !client.instance_ids_avail().contains(&instance_id),
@@ -3872,6 +3911,179 @@ mod tests {
             "on_instance_added (re-registration) not delivered to the supplied dispatch"
         );
 
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn only_successful_local_completion_clears_deadlines_on_stream_drop() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("local_completion")
+            .unwrap()
+            .component("worker")
+            .unwrap()
+            .endpoint("generate");
+        let client =
+            Client::with_reconcile_interval(endpoint.clone(), std::time::Duration::from_secs(3600))
+                .await
+                .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let id = client.wait_for_instances().await.unwrap()[0].id();
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+        for (signal, clears) in [
+            ("local", true),
+            ("stop", false),
+            ("kill", false),
+            ("drop", false),
+        ] {
+            let ctx = Arc::new(Controller::default());
+            client.record_request_success(id);
+            client.override_discovered_instances(vec![id]);
+            for _ in 0..2 {
+                client.record_request_deadline(id);
+            }
+            let items = tokio_stream::iter([TestResponse { error: None }]);
+            let stream = ResponseStream::new(Box::pin(items), ctx.clone());
+            let mut wrapped = router
+                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none(), None)
+                .unwrap();
+            assert!(wrapped.next().await.is_some());
+            match signal {
+                "local" => ctx.stop_after_local_completion(),
+                "stop" => {
+                    ctx.stop();
+                    ctx.stop_after_local_completion();
+                }
+                "kill" => {
+                    ctx.stop_after_local_completion();
+                    ctx.kill();
+                }
+                _ => {}
+            }
+            drop(wrapped);
+            client.record_request_deadline(id);
+            assert_eq!(
+                client.instance_ids_avail().contains(&id),
+                clears,
+                "{signal}"
+            );
+        }
+        rt.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_deadlines_allow_only_one_kv_recovery_probe() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("kv_probe")
+            .unwrap()
+            .component("worker")
+            .unwrap()
+            .endpoint("generate");
+        let client =
+            Client::with_reconcile_interval(endpoint.clone(), std::time::Duration::from_secs(3600))
+                .await
+                .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let id = client.wait_for_instances().await.unwrap()[0].id();
+        assert!(poll_until(|| client.instance_ids_avail().contains(&id)).await);
+        let dispatch = Arc::new(RecordingDispatch::default());
+        let router = Arc::new(
+            PushRouter::<u64, TestResponse>::from_client_with_options(
+                client.clone(),
+                RouterMode::KV,
+                PushRouterOptions {
+                    dispatch: Some(dispatch.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+        for _ in 0..3 {
+            let router = router.clone();
+            let start = start.clone();
+            tasks.spawn(async move {
+                let err = DynamoError::builder()
+                    .class(ErrorType::DeadlineExceeded)
+                    .build();
+                start.wait().await;
+                let error = router
+                    .wrap_with_fault_detection(Err(err.into()), id, tracing::Span::none(), None)
+                    .unwrap_err();
+                assert!(
+                    find_worker_error(error.as_ref(), DynamoError::is_request_deadline).is_some()
+                );
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert!(client.instance_ids_avail().is_empty());
+        assert!(
+            router
+                .dispatch_kv_admitted(SingleIn::new(0), id)
+                .await
+                .is_err()
+        );
+        client.override_discovered_instances(vec![id]);
+        // Hold admitted streams until every competing dispatch returns.
+        let mut attempts = tokio::task::JoinSet::new();
+        for n in 0..16 {
+            let router = router.clone();
+            attempts.spawn(async move { router.dispatch_kv_admitted(SingleIn::new(n), id).await });
+        }
+        let mut probes = Vec::new();
+        while let Some(result) = attempts.join_next().await {
+            match result.unwrap() {
+                Ok(stream) => probes.push(stream),
+                Err(error) => assert!(match_error_chain(
+                    error.as_ref(),
+                    &[ErrorType::Unavailable],
+                    &[]
+                )),
+            }
+        }
+        assert_eq!(probes.len(), 1);
+        client.override_discovered_instances(vec![id]);
+        assert!(
+            router
+                .dispatch_kv_admitted(SingleIn::new(1), id)
+                .await
+                .is_err()
+        );
+        drop(probes.pop().unwrap());
+        assert!(
+            router
+                .dispatch_kv_admitted(SingleIn::new(1), id)
+                .await
+                .is_err()
+        );
+        client.override_discovered_instances(vec![id]);
+        let mut probe = router
+            .dispatch_kv_admitted(SingleIn::new(1), id)
+            .await
+            .unwrap();
+        while probe.next().await.is_some() {}
+        assert!(client.instance_ids_avail().contains(&id));
+        assert!(
+            router
+                .dispatch_kv_admitted(SingleIn::new(2), id)
+                .await
+                .is_ok()
+        );
+        assert_eq!(dispatch.unary.lock().unwrap().len(), 3);
         rt.shutdown();
     }
 

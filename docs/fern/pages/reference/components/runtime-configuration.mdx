@@ -363,10 +363,16 @@ For image edits, these limits apply alongside the
   repeated dispatch to a stalled worker. Set a positive count to change the threshold, or
   `0` to disable this detector. Invalid values use 3. Restart the routing process after changing it.
   Each local routing view counts each request once per worker, in observed completion order.
-  A nonempty, error-free response that completes clears that worker's streak. Requests ending
-  in a deadline still receive the deadline error. With no routable worker, new inference requests
-  receive 503. Discovery reconciliation can readmit the worker; the next deadline trips again
-  until a successful response clears the streak. Removing the worker from discovery discards its streak.
+  A nonempty, error-free response clears the streak when it reaches EOF or the decoder
+  satisfies a local stop condition. Cancellation, abandoned streams and non-deadline failures
+  (including overload and disconnection) neither increment nor clear it. Transport faults can
+  still trigger their own immediate inhibition.
+  The request that reaches the threshold receives 504. Discovery reconciliation makes the worker
+  eligible for a single recovery request. While that request is in flight, normal routing skips
+  the worker and explicit KV dispatch to it returns 503. With no eligible worker, new inference
+  requests return 503. A successful response reopens routing. On failure or cancellation, the
+  next reconciliation allows one more probe. Recovery is local to each routing client. Removal
+  from discovery discards the worker's recovery state.
   `DYN_RUNTIME_INHIBITED_DURATION_SECS=0` disables local inhibition, including this detector.
 </ParamField>
 
@@ -375,7 +381,8 @@ For image edits, these limits apply alongside the
   a request-path failure while service discovery propagates the worker state. Set to `0` to disable
   local inhibition. The process reads this value once when the first client initializes; restart the
   process after changing it. Discovery updates remain authoritative, and direct dispatch bypasses the
-  local inhibited set while the selected worker remains in discovery.
+  local inhibited set while the selected worker remains in discovery, except for the single-request
+  recovery gate after repeated engine deadlines.
 </ParamField>
 
 <ParamField path="DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS" type="integer" default="0">
