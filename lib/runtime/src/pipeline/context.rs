@@ -70,6 +70,15 @@ impl<T: Send + Sync + 'static> Context<T> {
         self.controller.id()
     }
 
+    /// A transport-facing identity over the same cancellation and lifetime state.
+    /// All stream registrations for an attempt must see the same ID as its worker.
+    pub(crate) fn worker_context(&self, id: &str) -> Arc<dyn AsyncEngineContext> {
+        let mut view =
+            StreamContext::new(self.controller.clone(), Registry::new(), BTreeMap::new());
+        view.worker_request_id = Some(id.to_owned());
+        Arc::new(view)
+    }
+
     /// Get the content of the context
     pub fn content(&self) -> &T {
         &self.current
@@ -250,6 +259,7 @@ impl<T: Data> AsyncEngineContextProvider for Context<T> {
 
 #[derive(Debug, Clone)]
 pub struct StreamContext {
+    worker_request_id: Option<String>,
     controller: Arc<Controller>,
     registry: Arc<Registry>,
     stages: Vec<String>,
@@ -263,6 +273,7 @@ impl StreamContext {
         metadata: BTreeMap<String, String>,
     ) -> Self {
         StreamContext {
+            worker_request_id: None,
             controller,
             registry: Arc::new(registry),
             stages: Vec::new(),
@@ -300,7 +311,9 @@ impl StreamContext {
 #[async_trait]
 impl AsyncEngineContext for StreamContext {
     fn id(&self) -> &str {
-        self.controller.id()
+        self.worker_request_id
+            .as_deref()
+            .unwrap_or_else(|| self.controller.id())
     }
 
     fn stop(&self) {
@@ -575,6 +588,19 @@ mod tests {
                 message: format!("Processed length: {}", processed.length),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn worker_identity_shares_cancellation_with_the_logical_request() {
+        let request = Context::new(());
+        let worker = request.worker_context("retried-prefill");
+        let logical = request.context();
+        assert_eq!(worker.id(), "retried-prefill");
+        assert_ne!(worker.id(), logical.id());
+        logical.stop_after_local_completion();
+        assert!(worker.locally_completed());
+        worker.kill();
+        assert!(logical.is_killed());
     }
 
     #[tokio::test]

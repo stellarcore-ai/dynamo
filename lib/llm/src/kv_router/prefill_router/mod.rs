@@ -15,6 +15,9 @@ use dynamo_kv_router::{
     PrefillLoadEstimator, conditional_disagg::ConditionalDisaggPolicy,
     config::RouterConfigOverride, protocols::RoutingConstraints,
 };
+use dynamo_runtime::pipeline::network::egress::{
+    addressed_router::defer_worker_request_id, route_span::get_route_trace_context,
+};
 use dynamo_runtime::{
     error::{DynamoError, ErrorClass, ErrorType, match_error_chain},
     pipeline::{
@@ -28,6 +31,7 @@ use futures::stream::{self, StreamExt};
 use crate::{
     discovery::{ModelManager, WorkerSetTarget, WorkerSetTargetId},
     kv_router::{RoutingHost, SelectionPolicySource, routing_host::PrefillDispatch},
+    local_model::runtime_config::{DISAGG_PREFILL_CANCEL_ANYTIME_V1, DISAGG_PREFILL_KILL_V1},
     protocols::common::{
         extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
@@ -570,6 +574,12 @@ impl
 
         let tracker = prefill_req.tracker.clone();
         let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
+        // Migration keeps the public ID for local router bookkeeping. Give a
+        // retried native prefill its own wire ID so a delayed Abort from an
+        // earlier attempt cannot cancel its replacement on the same worker.
+        let retry_id = get_route_trace_context(&context)
+            .filter(|trace| trace.attempt() > 0)
+            .map(|_| defer_worker_request_id(&mut prefill_context));
         let prefill_ctx = prefill_context.context();
         if let Some(session_affinity) = session_affinity {
             prefill_context.insert(
@@ -611,6 +621,7 @@ impl
         let router = &binding.router;
         let endpoint_id = &binding.endpoint_id;
         let mut prefill_completion = None;
+        let mut pending_decode = handoff::PendingDecode::default();
         let prefill_result: Result<(PrefillOutcome, Option<RoutingConstraints>)> = async {
             let PrefillDispatch {
                 metadata: prepared,
@@ -619,16 +630,25 @@ impl
             } = router
                 .select_and_dispatch_prefill(prefill_context, |request, target| {
                     let prepared = self.prepare_prefill_dispatch(request, target, endpoint_id)?;
+                    let supports = |cap| {
+                        self.model_manager.worker_supports_runtime_capability(
+                            endpoint_id,
+                            prepared.worker_id,
+                            cap,
+                        )
+                    };
+                    let hard_kill = supports(DISAGG_PREFILL_KILL_V1);
                     let forwarding = cancellation::Forward::for_worker(
-                        self.decode_supports_prefill_cancellation,
-                        |cap| {
-                            self.model_manager.worker_supports_runtime_capability(
-                                endpoint_id,
-                                prepared.worker_id,
-                                cap,
-                            )
-                        },
+                        self.decode_supports_prefill_cancellation
+                            && supports(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+                        hard_kill,
                     );
+                    if hard_kill {
+                        pending_decode.arm(prefill_ctx.clone());
+                        if let Some(id) = retry_id {
+                            id.get_or_init(|| uuid::Uuid::new_v4().to_string());
+                        }
+                    }
                     if let Some(guard) = forwarding
                         .and_then(|mode| mode.arm(engine_ctx.clone(), Arc::downgrade(&prefill_ctx)))
                     {
@@ -709,6 +729,7 @@ impl
         // of launching a generation-only request with missing handoff IDs.
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
+                pending_decode.disarm();
                 let output = strip_terminal_disaggregated_params(*output);
                 return Ok(dynamo_runtime::pipeline::ResponseStream::new(
                     Box::pin(stream::once(async move { output })),
@@ -769,10 +790,19 @@ impl
         match prefill_completion {
             Some(completion) => {
                 completion
-                    .forward_decode(decode, engine_ctx, output, prefill_engine_ctx)
+                    .forward_decode(
+                        decode,
+                        engine_ctx,
+                        output,
+                        prefill_engine_ctx,
+                        pending_decode,
+                    )
                     .await
             }
-            None => decode.await,
+            None => {
+                pending_decode.disarm();
+                decode.await
+            }
         }
     }
 }
@@ -1291,6 +1321,7 @@ mod tests {
                     Context::new(()).context(),
                     PrefillNeed::None,
                     Context::new(()).context(),
+                    Default::default(),
                 )
                 .await
                 .unwrap_err();

@@ -384,6 +384,7 @@ mod tests {
                     context,
                     PrefillNeed::None,
                     Arc::new(Controller::default()),
+                    Default::default(),
                 )
                 .await
             {

@@ -6,10 +6,6 @@ use std::sync::{Arc, Weak};
 use dynamo_runtime::engine::{AsyncEngineContext, EngineContextGuard};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::local_model::runtime_config::{
-    DISAGG_PREFILL_CANCEL_ANYTIME_V1, DISAGG_PREFILL_KILL_V1,
-};
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Forward {
     StopAndKill,
@@ -17,13 +13,10 @@ pub(super) enum Forward {
 }
 
 impl Forward {
-    pub(super) fn for_worker(
-        decode_supports_anytime: bool,
-        prefill_supports: impl Fn(&str) -> bool,
-    ) -> Option<Self> {
-        if decode_supports_anytime && prefill_supports(DISAGG_PREFILL_CANCEL_ANYTIME_V1) {
+    pub(super) fn for_worker(paired_anytime: bool, prefill_kill: bool) -> Option<Self> {
+        if paired_anytime {
             Some(Self::StopAndKill)
-        } else if prefill_supports(DISAGG_PREFILL_KILL_V1) {
+        } else if prefill_kill {
             Some(Self::KillOnly)
         } else {
             None
@@ -68,11 +61,8 @@ mod tests {
         for decode_anytime in [false, true] {
             for prefill_anytime in [false, true] {
                 for prefill_kill in [false, true] {
-                    let actual = Forward::for_worker(decode_anytime, |cap| match cap {
-                        DISAGG_PREFILL_CANCEL_ANYTIME_V1 => prefill_anytime,
-                        DISAGG_PREFILL_KILL_V1 => prefill_kill,
-                        _ => unreachable!(),
-                    });
+                    let actual =
+                        Forward::for_worker(decode_anytime && prefill_anytime, prefill_kill);
                     assert_eq!(
                         actual.is_some(),
                         (decode_anytime && prefill_anytime) || prefill_kill

@@ -672,6 +672,7 @@ mod tests {
                     request_context,
                     output,
                     prefill_context.clone(),
+                    Default::default(),
                 )
                 .await
                 .expect_err("decode routing must refuse the unknown class");

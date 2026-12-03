@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::unified_client::RequestPlaneClient;
@@ -408,6 +408,18 @@ fn serialize_control_message(control_message: &RequestControlMessage) -> Result<
     Ok(ctrl)
 }
 
+const WORKER_REQUEST_ID_KEY: &str = "dynamo.worker_request_id";
+
+/// Allow a routing decision to give a physical dispatch its own worker ID.
+/// Local booking, tracing and cancellation still use the original context.
+pub fn defer_worker_request_id<T: Data>(
+    request: &mut context::Context<T>,
+) -> Arc<OnceLock<String>> {
+    let id = Arc::new(OnceLock::new());
+    request.insert_arc(WORKER_REQUEST_ID_KEY, id.clone());
+    id
+}
+
 /// Build the request control message, and serialize for transfer.
 ///
 /// `request` provides the optional unary request payload. Should set for
@@ -415,6 +427,7 @@ fn serialize_control_message(control_message: &RequestControlMessage) -> Result<
 /// `send_conn_info` provides the connection info for the request stream.
 /// Should set for ManyIn generation.
 fn build_request_envelope<T>(
+    request_id: &str,
     context: &context::Context<()>,
     recv_conn_info: ConnectionInfo,
     send_conn_info: Option<ConnectionInfo>,
@@ -424,7 +437,6 @@ fn build_request_envelope<T>(
 where
     T: serde::Serialize,
 {
-    let request_id = context.id();
     let request_type = if send_conn_info.is_some() {
         RequestType::ManyIn
     } else {
@@ -823,7 +835,14 @@ impl AddressedPushRouter {
         T: Data + Serialize,
         U: Data + for<'de> Deserialize<'de> + MaybeError,
     {
+        let worker_id = context
+            .get_optional::<OnceLock<String>>(WORKER_REQUEST_ID_KEY)
+            .map_err(Error::msg)?;
         let engine_ctx = context.context();
+        let transport_ctx = match worker_id.as_deref().and_then(OnceLock::get) {
+            Some(id) => context.worker_context(id),
+            None => engine_ctx.clone(),
+        };
         let defer_cancellation_until_prologue =
             matches!(prologue_wait, PrologueWait::Retained { .. });
 
@@ -839,7 +858,7 @@ impl AddressedPushRouter {
         // the request-stream registration is handed off to its forwarder below.
         let (send_registered, recv_registered) = self
             .register_streams(
-                engine_ctx.clone(),
+                transport_ctx.clone(),
                 enable_request_stream,
                 defer_cancellation_until_prologue,
             )
@@ -899,7 +918,9 @@ impl AddressedPushRouter {
             }
         }
 
+        let request_id = transport_ctx.id();
         let buffer = build_request_envelope(
+            request_id,
             context,
             recv_registered.connection_info.clone(),
             send_registered.as_ref().map(|r| r.connection_info.clone()),
@@ -909,7 +930,7 @@ impl AddressedPushRouter {
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
-        let request_plane_response = self.dispatch_buffer(address, buffer, context.id()).await?;
+        let request_plane_response = self.dispatch_buffer(address, buffer, request_id).await?;
         REQUEST_PLANE_SEND_SECONDS.observe(tx_start.elapsed().as_secs_f64());
 
         // A worker rejection surfaces on the request-plane ACK, not the response
@@ -949,7 +970,7 @@ impl AddressedPushRouter {
             spawn_request_stream_forwarder(
                 request_stream_provider,
                 stream,
-                engine_ctx.clone(),
+                transport_ctx.clone(),
                 payload_codec,
             )
             .await?;
@@ -1399,10 +1420,11 @@ mod tests {
                 &self,
                 _address: String,
                 payload: Bytes,
-                _headers: super::super::unified_client::Headers,
+                headers: super::super::unified_client::Headers,
             ) -> anyhow::Result<Bytes> {
                 let message = TwoPartCodec::default().decode_message(payload)?;
-                let control = serde_json::from_slice(&message.header)?;
+                let control: RequestControlMessage = serde_json::from_slice(&message.header)?;
+                assert_eq!(headers.get("request-id"), Some(&control.id));
                 self.0.send(control).await?;
                 Ok(Bytes::new())
             }
@@ -1445,11 +1467,16 @@ mod tests {
                 callbacks,
                 responses,
             );
-            let request = SingleIn::new(AddressedRequest::new(42_u64, "test".to_string()));
+            let mut request = SingleIn::new(AddressedRequest::new(42_u64, "test".to_string()));
+            let logical_id = request.id().to_string();
+            super::defer_worker_request_id(&mut request)
+                .set("physical-attempt".into())
+                .unwrap();
             let pool = quic_response::QuicResponseClientPool::from_env().unwrap();
             let (response, (mut sender, payload_codec)) =
                 tokio::join!(router.generate(request), async {
                     let control = request_rx.recv().await.unwrap();
+                    assert_eq!(control.id, "physical-attempt");
                     let worker_context =
                         Context::with_id_and_metadata((), control.id, control.metadata);
                     let mut sender = pool
@@ -1463,6 +1490,7 @@ mod tests {
             // Send data only after generate() returns through wait(), so cleanup on
             // success cannot be hidden by data buffered before the handshake finishes.
             let mut response: ManyOut<Annotated<u64>> = response.unwrap();
+            assert_eq!(response.context().id(), logical_id);
             // The first item uses QUIC's priority lane; the second uses its bulk lane.
             for value in [1_u64, 2] {
                 sender
@@ -1583,6 +1611,7 @@ mod tests {
 
         let request = TestRequest { value: 123 };
         let buffer = build_request_envelope(
+            "test",
             &Context::new(()),
             ConnectionInfo {
                 transport: "tcp".to_string(),

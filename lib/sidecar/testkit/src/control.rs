@@ -27,6 +27,7 @@ pub enum OpenAction {
     Fail,
     Reject,
     Hold,
+    HoldThenFail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +249,10 @@ impl<P: Protocol> Controller<P> {
                 ));
             }
             OpenAction::Hold => handle.0.release.notified().await,
+            OpenAction::HoldThenFail => {
+                handle.0.release.notified().await;
+                return Err(P::injected_error("injected open failure"));
+            }
         }
         Ok(OpenedRequest { handle, guard })
     }

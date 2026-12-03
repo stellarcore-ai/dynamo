@@ -164,7 +164,7 @@ impl RoutingHostBuilder {
 
 // A prefill sidecar announces the bootstrap address as a data frame as soon
 // as Generate opens, before the engine has run. Only engine output proves progress.
-fn has_engine_output(item: &Annotated<LLMEngineOutput>) -> bool {
+pub(crate) fn has_engine_output(item: &Annotated<LLMEngineOutput>) -> bool {
     !item.is_event()
         && item
             .data

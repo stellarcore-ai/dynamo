@@ -1473,12 +1473,25 @@ mod tests {
 
     #[tokio::test]
     async fn migration_releases_prefill_booking_only_for_committed_retry() {
-        // Isolate the process-global TCP request server, as in the routing-hop test above.
-        const TEST: &str = concat!(
-            module_path!(),
-            "::migration_releases_prefill_booking_only_for_committed_retry"
-        );
-        let test_name = TEST.split_once("::").unwrap().1;
+        migration_with_staged_prefill(
+            "migration_releases_prefill_booking_only_for_committed_retry",
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_and_exhausted_decode_attempts_abort_their_own_prefills() {
+        migration_with_staged_prefill(
+            "failed_and_exhausted_decode_attempts_abort_their_own_prefills",
+            true,
+        )
+        .await;
+    }
+
+    async fn migration_with_staged_prefill(test: &str, hard_kill: bool) {
+        let test = format!("{}::{test}", module_path!());
+        let test_name = test.split_once("::").unwrap().1;
         if std::env::var("DYNAMO_ROUTING_HOP_TEST").as_deref() != Ok(test_name) {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child
@@ -1543,6 +1556,15 @@ mod tests {
         };
         let mut advertised = card(Some(RouterConfig::new(RouterMode::KV, kv_config)));
         advertised.kv_cache_block_size = 64;
+        if hard_kill {
+            advertised
+                .runtime_config
+                .set_engine_specific(
+                    crate::local_model::runtime_config::DISAGG_PREFILL_KILL_V1,
+                    true,
+                )
+                .unwrap();
+        }
         worker_runtime
             .discovery()
             .register(
@@ -1615,6 +1637,14 @@ mod tests {
                     });
             assert_eq!(tokens, vec![7]);
 
+            if hard_kill {
+                let cancelled = tokio::time::timeout(Duration::from_secs(3), cancellations.recv())
+                    .await
+                    .expect("the failed attempt must cancel its staged prefill")
+                    .unwrap();
+                assert_eq!(cancelled, id);
+            }
+
             // Once retries run out, the last attempt's prefill keeps its booking
             // while it runs.
             let id = uuid::Uuid::new_v4().to_string();
@@ -1627,6 +1657,24 @@ mod tests {
                 crate::migration::is_migratable(error.as_ref()),
                 "decode failure must be migratable: {error:#}"
             );
+            if hard_kill {
+                let mut ids = std::collections::HashSet::new();
+                for _ in 0..2 {
+                    ids.insert(
+                        tokio::time::timeout(Duration::from_secs(3), cancellations.recv())
+                            .await
+                            .expect("exhausted attempt must cancel its staged prefill")
+                            .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    ids.len(),
+                    2,
+                    "late aborts must not target a replacement prefill"
+                );
+                assert!(ids.contains(&id));
+                continue;
+            }
             let rebook = router
                 .generate(
                     dynamo_runtime::pipeline::Context::with_id_and_metadata(

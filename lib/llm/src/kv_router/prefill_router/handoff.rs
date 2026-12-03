@@ -17,6 +17,7 @@ use tracing::Instrument;
 use super::PrefillError;
 use crate::http::service::metrics::request_deadline_exceeded;
 use crate::kv_router::UnknownPolicyClassRefusal;
+use crate::kv_router::routing_host::has_engine_output;
 use crate::protocols::{
     common::llm_backend::{FinishReason, LLMEngineOutput},
     response_merge::{PREFILL_OUTPUT_ANNOTATION, PrefillNeed},
@@ -25,9 +26,58 @@ use crate::protocols::{
 /// Prefill's last `engine_data`.
 pub(super) type PrefillOutput = Option<serde_json::Value>;
 
-/// Dropping the observer detaches the task: client disconnects must not abort a
-/// prefill whose KV transfer may still be needed by the decode worker.
+/// Dropping this observer detaches the background drain. The negotiated
+/// cancellation policy controls the remote prefill independently.
 pub(super) struct PrefillTask(JoinHandle<Result<PrefillOutput, PrefillError>>);
+
+/// Owned first by dispatch, then by the returned response stream. An abandoned
+/// attempt must release its staged prefill even while another owner holds the
+/// client context, or a migration is already dispatching the next attempt.
+#[derive(Default)]
+pub(super) struct PendingDecode(Option<Arc<dyn AsyncEngineContext>>);
+
+impl PendingDecode {
+    pub(super) fn arm(&mut self, prefill: Arc<dyn AsyncEngineContext>) {
+        self.0 = Some(prefill);
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0.take();
+    }
+
+    /// An opened stream or a routing annotation alone does not prove that
+    /// decode received the KV. Its first actual engine output does.
+    fn ended_before_handshake(&mut self, item: Option<&Annotated<LLMEngineOutput>>) -> bool {
+        if self.0.is_none() {
+            return false;
+        }
+        match item {
+            None => self.cancel(),
+            Some(item) if decode_failed(item) => self.cancel(),
+            Some(item) => {
+                if has_engine_output(item) {
+                    self.disarm();
+                }
+                false
+            }
+        }
+    }
+
+    fn cancel(&mut self) -> bool {
+        if let Some(prefill) = self.0.take() {
+            prefill.kill();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for PendingDecode {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Prefill's output as a stream item tagged with [`PREFILL_OUTPUT_ANNOTATION`].
 fn output_item(output: PrefillOutput) -> Option<Annotated<LLMEngineOutput>> {
@@ -42,7 +92,7 @@ fn output_item(output: PrefillOutput) -> Option<Annotated<LLMEngineOutput>> {
 }
 
 impl PrefillTask {
-    /// Observe completion without dropping staged KV on client disconnect.
+    /// Observe prefill completion independently of the caller polling decode.
     pub(super) fn spawn(
         future: impl Future<Output = Result<PrefillOutput, PrefillError>> + Send + 'static,
         prefill_context: Arc<dyn AsyncEngineContext>,
@@ -115,6 +165,7 @@ impl PrefillTask {
         request_context: Arc<dyn AsyncEngineContext>,
         output: PrefillNeed,
         prefill_context: Arc<dyn AsyncEngineContext>,
+        mut pending: PendingDecode,
     ) -> anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let emit = output != PrefillNeed::None; // Prefill metadata, not generated tokens.
         let mut completion = Box::pin(self.wait());
@@ -122,6 +173,7 @@ impl PrefillTask {
         let mut response = tokio::select! {
             biased;
             result = &mut completion => {
+                pending.disarm();
                 let prefill = result.inspect_err(|_| request_context.stop_generating())?;
                 let response = decode.await?;
                 if !emit {
@@ -134,13 +186,15 @@ impl PrefillTask {
             result = &mut decode => match result {
                 Ok(response) => response,
                 Err(error) => {
-                    cancel_prefill_on_decode_error(&error, prefill_context.as_ref());
+                    if !pending.cancel() {
+                        cancel_prefill_on_decode_error(&error, prefill_context.as_ref());
+                    }
                     return Err(error);
                 }
             },
         };
-        // Move the completion future into the response stream. The task itself
-        // keeps running if this stream is dropped during client cancellation.
+        // The response owns both the observer and the pending handshake guard,
+        // including when it is dropped before its first poll.
         let context = response.context();
         let stream_context = context.clone();
         let stream = async_stream::stream! {
@@ -150,21 +204,33 @@ impl PrefillTask {
                 // to preserve BeforeFirst ordering and backpressure.
                 let mut first_decode_output = None;
                 let mut decode_ended = false;
-                let prefill_result = tokio::select! {
-                    biased;
-                    result = &mut completion => result,
-                    item = response.next() => {
-                        if let Some(error) = item.as_ref().and_then(|item| item.err())
-                            && cancel_prefill_on_decode_rejection(&error, prefill_context.as_ref())
-                        {
-                            yield item.unwrap();
-                            return;
+                let prefill_result = loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut completion => break result,
+                        item = response.next() => {
+                            if pending.ended_before_handshake(item.as_ref()) {
+                                yield item.unwrap_or_else(incomplete_decode);
+                                return;
+                            }
+                            if pending.0.is_some() {
+                                // Only control frames can precede the first real decode output.
+                                yield item.unwrap();
+                                continue;
+                            }
+                            if let Some(error) = item.as_ref().and_then(|item| item.err())
+                                && cancel_prefill_on_decode_rejection(&error, prefill_context.as_ref())
+                            {
+                                yield item.unwrap();
+                                return;
+                            }
+                            decode_ended = item.is_none();
+                            first_decode_output = item;
+                            break completion.as_mut().await;
                         }
-                        decode_ended = item.is_none();
-                        first_decode_output = item;
-                        completion.as_mut().await
                     }
                 };
+                pending.disarm();
                 match prefill_result {
                     Ok(output) => {
                         if let Some(item) = output_item(output) {
@@ -195,6 +261,7 @@ impl PrefillTask {
                 tokio::select! {
                     biased;
                     result = &mut completion => {
+                        pending.disarm();
                         match result {
                             Ok(prefill) => if emit && let Some(item) = output_item(prefill) {
                                 yield item;
@@ -212,12 +279,11 @@ impl PrefillTask {
                         return;
                     }
                     output = response.next() => {
-                        if output.as_ref().is_some_and(|output| {
-                            output.err().is_some() || matches!(
-                                output.data.as_ref().and_then(|data| data.finish_reason.as_ref()),
-                                Some(FinishReason::Error(_) | FinishReason::Cancelled)
-                            )
-                        }) {
+                        if pending.ended_before_handshake(output.as_ref()) {
+                            yield output.unwrap_or_else(incomplete_decode);
+                            return;
+                        }
+                        if output.as_ref().is_some_and(decode_failed) {
                             if let Some(error) = output.as_ref().and_then(|output| output.err()) {
                                 cancel_prefill_on_decode_rejection(&error, prefill_context.as_ref());
                             }
@@ -264,7 +330,28 @@ impl PrefillTask {
     }
 }
 
-/// Cancel prefill when decode dispatch fails with an admission refusal, because the decode
+fn incomplete_decode() -> Annotated<LLMEngineOutput> {
+    use dynamo_runtime::error::{BackendError, ErrorType};
+    Annotated::from_err(
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::StreamIncomplete))
+            .message("decode stream closed before completing the prefill handoff")
+            .build(),
+    )
+}
+
+fn decode_failed(output: &Annotated<LLMEngineOutput>) -> bool {
+    output.err().is_some()
+        || matches!(
+            output
+                .data
+                .as_ref()
+                .and_then(|data| data.finish_reason.as_ref()),
+            Some(FinishReason::Error(_) | FinishReason::Cancelled)
+        )
+}
+
+/// Without negotiated hard cancellation, cancel prefill on admission refusal, when the decode
 /// router refused the request's unknown policy class at class entry, or because the request's
 /// deadline expired in the decode router's queue. None has a receiver waiting for staged KV.
 /// Other deadline errors, such as response timeouts, may follow dispatch and keep prefill.
@@ -334,6 +421,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_or_abandoned_decode_dispatch_kills_only_its_prefill() {
+        for cause in [
+            Some(ErrorType::Disconnected),
+            Some(ErrorType::WorkerOverloaded),
+            None,
+        ] {
+            let (release, task) = pending_prefill();
+            let prefill = Arc::new(Controller::default());
+            let client = Arc::new(Controller::default());
+            let mut pending = PendingDecode::default();
+            pending.arm(prefill.clone());
+            let decode = async {
+                match cause {
+                    Some(kind) => Err(DynamoError::builder()
+                        .error_type(kind)
+                        .message("decode dispatch failed")
+                        .build()
+                        .into()),
+                    None => std::future::pending().await,
+                }
+            };
+            let mut dispatch = Box::pin(task.forward_decode(
+                decode,
+                client.clone(),
+                PrefillNeed::None,
+                prefill.clone(),
+                pending,
+            ));
+            if let Some(kind) = cause {
+                let error = dispatch.await.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<DynamoError>().unwrap().error_type(),
+                    kind
+                );
+            } else {
+                assert!(dispatch.as_mut().now_or_never().is_none());
+                drop(dispatch);
+            }
+            assert!(prefill.is_killed());
+            assert!(!client.is_stopped());
+            release.send(Ok(None)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prefill_is_killed_before_yielding_a_decode_failure_or_empty_eof() {
+        for output in [
+            PrefillNeed::None,
+            PrefillNeed::BeforeFirst,
+            PrefillNeed::BeforeLast,
+        ] {
+            for failure in [
+                Some(Annotated::from_err(
+                    DynamoError::builder()
+                        .error_type(ErrorType::WorkerOverloaded)
+                        .message("decode admission rejected")
+                        .build(),
+                )),
+                Some(Annotated::from_data(LLMEngineOutput::cancelled())),
+                Some(Annotated::from_data(LLMEngineOutput::error(
+                    "decode failed".into(),
+                ))),
+                None,
+            ] {
+                let (release, task) = pending_prefill();
+                let prefill = Arc::new(Controller::default());
+                let client = Arc::new(Controller::default());
+                let mut pending = PendingDecode::default();
+                pending.arm(prefill.clone());
+                let control = Annotated::from_annotation("routing", &()).unwrap();
+                let stream = stream::iter(Some(control).into_iter().chain(failure));
+                let response: ManyOut<Annotated<LLMEngineOutput>> =
+                    ResponseStream::new(Box::pin(stream), client.clone());
+                let mut response = task
+                    .forward_decode(
+                        async { Ok(response) },
+                        client.clone(),
+                        output,
+                        prefill.clone(),
+                        pending,
+                    )
+                    .await
+                    .unwrap();
+                assert!(response.next().await.unwrap().is_event());
+                assert!(!prefill.is_stopped());
+                let item = response.next().await.unwrap();
+                assert!(decode_failed(&item));
+                assert!(prefill.is_killed());
+                assert!(!client.is_stopped());
+                release.send(Ok(None)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_decode_only_kills_a_pending_handoff() {
+        for poll_first_token in [false, true] {
+            let (release, task) = pending_prefill();
+            let prefill = Arc::new(Controller::default());
+            let client = Arc::new(Controller::default());
+            let mut pending = PendingDecode::default();
+            pending.arm(prefill.clone());
+            let token = Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![1],
+                ..Default::default()
+            });
+            let stream = stream::iter([token]).chain(stream::pending());
+            let response: ManyOut<Annotated<LLMEngineOutput>> =
+                ResponseStream::new(Box::pin(stream), client.clone());
+            let mut response = task
+                .forward_decode(
+                    async { Ok(response) },
+                    client.clone(),
+                    PrefillNeed::None,
+                    prefill.clone(),
+                    pending,
+                )
+                .await
+                .unwrap();
+            if poll_first_token {
+                assert_eq!(
+                    response.next().await.unwrap().data.unwrap().token_ids,
+                    vec![1]
+                );
+            }
+            drop(response);
+            assert_eq!(prefill.is_killed(), !poll_first_token);
+            assert!(!client.is_stopped());
+            release.send(Ok(None)).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn failure_interrupts_pending_decode_dispatch() {
         let (tx, task) = pending_prefill();
         let context = Arc::new(Controller::default());
@@ -342,6 +562,7 @@ mod tests {
             context.clone(),
             PrefillNeed::None,
             Arc::new(Controller::default()),
+            Default::default(),
         ));
         assert!(response.as_mut().now_or_never().is_none());
         tx.send(failure()).unwrap();
@@ -365,6 +586,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -409,6 +631,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -446,6 +669,7 @@ mod tests {
                 context,
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -473,6 +697,7 @@ mod tests {
                 context,
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -507,6 +732,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -539,6 +765,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -575,6 +802,7 @@ mod tests {
                     context.clone(),
                     PrefillNeed::BeforeFirst,
                     Arc::new(Controller::default()),
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -606,6 +834,7 @@ mod tests {
             context.clone(),
             PrefillNeed::BeforeFirst,
             Arc::new(Controller::default()),
+            Default::default(),
         );
         let mut response = response.await.unwrap();
         tx.send(failure()).unwrap();
@@ -634,6 +863,7 @@ mod tests {
                 context,
                 PrefillNeed::BeforeLast,
                 Arc::new(Controller::default()),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -686,6 +916,7 @@ mod tests {
                     context.clone(),
                     PrefillNeed::BeforeFirst,
                     Arc::new(Controller::default()),
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -741,6 +972,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                Default::default(),
             )
             .await;
         let Err(error) = result else {
@@ -785,6 +1017,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -821,6 +1054,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                Default::default(),
             )
             .await;
         assert!(result.is_err());

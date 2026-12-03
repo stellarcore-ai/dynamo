@@ -1237,6 +1237,88 @@ async fn prefill_router_preserves_handoff_failure_and_cancellation<
         .unwrap();
     terminal(outputs(stream).await, &d.tokens(), 4, FinishReason::Length);
     assert!(p.reached(Event::Received));
+    if P::HAS_BOOTSTRAP {
+        let id = "abandoned-decode";
+        let observed = prefill_control.request(id, prefill_plan);
+        let downstream = decode_control.request(
+            id,
+            RequestPlan {
+                open: OpenAction::Hold,
+                stream: None,
+            },
+        );
+        let request = env.request(id, 3);
+        let client = request.context();
+        let mut dispatch = Box::pin(router.generate(request, decode_router.clone()));
+        let response = tokio::select! {
+            result = &mut dispatch => Some(result.unwrap()),
+            _ = downstream.wait(Event::Received) => None,
+        };
+        bounded(
+            "staged prefill before dropping decode",
+            observed.wait(Event::Received),
+        )
+        .await;
+        drop(response);
+        drop(dispatch);
+        bounded(
+            "abandoned decode aborts its staged prefill",
+            observed.wait(Event::Aborted),
+        )
+        .await;
+        bounded(
+            "abandoned decode closes native prefill",
+            observed.wait(Event::Dropped),
+        )
+        .await;
+        assert!(!client.is_stopped());
+        downstream.release();
+
+        let id = "decode-unavailable";
+        let staged = prefill_control.request(id, prefill_plan);
+        let failing = decode_control.request(
+            id,
+            RequestPlan {
+                open: OpenAction::HoldThenFail,
+                stream: None,
+            },
+        );
+        bounded(
+            "native decode failure aborts only the staged request",
+            async {
+                tokio::join!(
+                    async {
+                        let request = env.request(id, 3);
+                        let client = request.context();
+                        match router.generate(request, decode_router.clone()).await {
+                            Ok(stream) => {
+                                failure(outputs(stream).await, &[], BackendError::CannotConnect);
+                            }
+                            Err(error) => assert!(
+                                dynamo_runtime::error::match_error_chain(
+                                    error.as_ref(),
+                                    &[dynamo_backend_common::ErrorType::Backend(
+                                        BackendError::CannotConnect
+                                    )],
+                                    &[]
+                                ),
+                                "{error}"
+                            ),
+                        }
+                        assert!(!client.is_killed());
+                    },
+                    async {
+                        staged.wait(Event::Received).await;
+                        failing.wait(Event::Received).await;
+                        failing.release();
+                        staged.wait(Event::Aborted).await;
+                        staged.wait(Event::Dropped).await;
+                    }
+                );
+            },
+        )
+        .await;
+    }
     prefill.shutdown().await;
     decode.shutdown().await;
     env.withdrawn("backend", &decode_router).await;
