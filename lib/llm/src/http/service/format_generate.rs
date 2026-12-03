@@ -340,7 +340,11 @@ async fn handler(
         Ok(model) => model,
         Err((status, message)) => return reject(error_response(format, status, message)),
     };
-    let selected = match ready_model(state, &model) {
+    let selected = match ready_model(
+        state,
+        &model,
+        crate::discovery::InferenceEndpoint::Generate(capability),
+    ) {
         Ok(Some(selected)) => selected,
         Ok(None) => {
             return reject(error_response(

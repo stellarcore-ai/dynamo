@@ -18,13 +18,14 @@ dynamo-sglang-generate = { workspace = true }
 dynamo-vllm-generate = { workspace = true }
 
 [dev-dependencies]
+temp-env = "0.3.6"
 dynamo-sglang-generate = { workspace = true, features = ["testkit"] }
 dynamo-runtime = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 prometheus = { workspace = true }
 uuid = { workspace = true }

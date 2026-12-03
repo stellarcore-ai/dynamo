@@ -2501,6 +2501,7 @@ dependencies = [
  "futures",
  "prometheus",
  "serde_json",
+ "temp-env",
  "tokio",
  "tower 0.5.3",
  "uuid",

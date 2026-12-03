@@ -96,21 +96,48 @@ async fn generate_retains_explicit_and_implicit_model_after_worker_loss() {
             serde_json::json!({"model":"test-model","token_ids":[1],"sampling_params":{}}),
         ),
     ] {
-        let state = state();
-        let fail = Arc::new(FailingEngine(
-            dynamo_runtime::error::ErrorType::InvalidArgument,
-        ));
-        // Reaching this typed worker failure proves the route is live.
-        let initial = respond(
-            state.clone(),
-            format.clone(),
-            fail,
-            valid.clone(),
-            HeaderMap::new(),
-        )
-        .await;
-        assert_eq!(initial.status(), StatusCode::BAD_REQUEST);
-        let (_, router) = format_generate::router(state.clone(), None, format);
+        let state = temp_env::with_var("DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS", Some("600"), state);
+        use dynamo_llm::{
+            discovery::WorkerSet, model_card::ModelDeploymentCard, worker_type::WorkerType,
+        };
+        let manager = state.manager();
+        let pd_set = |role, peer| {
+            let mut card = ModelDeploymentCard::with_name_only("test-model");
+            card.worker_type = Some(role);
+            card.needs = vec![vec![peer]];
+            card.runtime_config
+                .runtime_data
+                .insert(format.capability().into(), true.into());
+            WorkerSet::new("deployment".into(), card.mdcsum().into(), card)
+        };
+        let output = LLMEngineOutput {
+            token_ids: vec![1],
+            finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
+            engine_data: Some(
+                serde_json::json!({"sglang_response":{"output_ids":[1],"text":"ok"}}),
+            ),
+            ..Default::default()
+        };
+        let add_decode = || {
+            assert!(manager.add_worker_set(
+                "test-model",
+                "decode",
+                pd_set(WorkerType::Decode, WorkerType::Prefill).with_generate_engine(Arc::new(
+                    ReplayEngine(vec![Annotated::from_data(output.clone())], false)
+                ))
+            ))
+        };
+        let add_prefill = |key| {
+            assert!(manager.add_worker_set(
+                "test-model",
+                key,
+                pd_set(WorkerType::Prefill, WorkerType::Decode)
+            ))
+        };
+        let remove = |key| {
+            manager.remove_worker_set("test-model", key).unwrap();
+        };
+        let (_, router) = format_generate::router(state.clone(), None, format.clone());
         let call = async |body: Value| {
             router
                 .clone()
@@ -123,34 +150,55 @@ async fn generate_retains_explicit_and_implicit_model_after_worker_loss() {
                 .await
                 .unwrap()
         };
-        // The Generate worker can leave before the last, non-Generate PD group.
-        let other = dynamo_llm::discovery::WorkerSet::new(
-            "other".into(),
-            "other".into(),
-            dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model"),
-        );
-        assert!(state.manager().add_worker_set("test-model", "other", other));
-        let worker = state
-            .manager()
-            .remove_worker_set("test-model", "test")
-            .unwrap();
-        state
-            .manager()
-            .remove_worker_set("test-model", "other")
-            .unwrap();
-        let response = call(valid.clone()).await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!response.headers().contains_key("retry-after"));
-        assert_eq!(
-            json(response).await["error"]["type"],
-            "model_temporarily_unavailable"
-        );
-        assert!(
-            state
-                .manager()
-                .add_worker_set_arc("test-model", "test", worker)
-        );
-        assert_eq!(call(valid).await.status(), StatusCode::BAD_REQUEST);
+        let check = async |status: StatusCode, departed: bool| {
+            let response = call(valid.clone()).await;
+            assert_eq!(response.status(), status);
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                assert!(!response.headers().contains_key("retry-after"));
+                if departed {
+                    assert_eq!(
+                        json(response).await["error"]["type"],
+                        "model_temporarily_unavailable"
+                    );
+                }
+            }
+        };
+        add_prefill("prefill");
+        if valid.get("model").is_some() {
+            check(StatusCode::SERVICE_UNAVAILABLE, false).await;
+        }
+        add_decode();
+        check(StatusCode::OK, false).await;
+        remove("prefill");
+        check(StatusCode::SERVICE_UNAVAILABLE, false).await;
+        add_prefill("prefill");
+        check(StatusCode::OK, false).await;
+        remove("decode");
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(181)).await;
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        tokio::time::advance(std::time::Duration::from_secs(420)).await;
+        check(StatusCode::NOT_FOUND, false).await;
+        add_prefill("prefill-b");
+        remove("prefill-b");
+        check(StatusCode::NOT_FOUND, false).await;
+        remove("prefill");
+        check(StatusCode::NOT_FOUND, false).await;
+        tokio::time::resume();
+        add_prefill("prefill");
+        add_decode();
+        add_prefill("prefill-b");
+        remove("decode");
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        remove("prefill-b");
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        remove("prefill");
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        add_prefill("prefill");
+        check(StatusCode::SERVICE_UNAVAILABLE, true).await;
+        add_decode();
+        check(StatusCode::OK, false).await;
     }
 }
 

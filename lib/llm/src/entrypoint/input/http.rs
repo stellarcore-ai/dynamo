@@ -438,7 +438,7 @@ fn update_http_endpoints(service: Arc<HttpService>, model_type: ModelUpdate) -> 
             for endpoint_type in
                 vacated.as_endpoint_types_with_anthropic(service.anthropic_api_enabled())
             {
-                service.enable_model_endpoint(endpoint_type, false)?;
+                service.withdraw_discovered_endpoint(endpoint_type)?;
             }
         }
     }
@@ -591,6 +591,129 @@ mod tests {
         let mut card = ModelDeploymentCard::with_name_only(name);
         card.model_type = ModelType::Chat;
         card
+    }
+
+    #[tokio::test]
+    async fn pd_chat_tracks_the_last_decode_group_through_discovery_route_updates() {
+        use crate::discovery::WorkerSet;
+        use crate::worker_type::WorkerType;
+        use tokio::time::{Duration, advance, pause, resume};
+        use tokio_util::sync::CancellationToken;
+
+        let service =
+            temp_env::with_var("DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS", Some("600"), || {
+                Arc::new(HttpService::builder().build().unwrap())
+            });
+        let manager = service.model_manager();
+        let register = |key: &str, role, peer| {
+            let mut card = chat_card("pd");
+            card.model_type = if role == WorkerType::Decode {
+                ModelType::Chat
+            } else {
+                ModelType::Prefill
+            };
+            card.worker_type = Some(role);
+            card.needs = vec![vec![peer]];
+            let mut set = WorkerSet::new("deployment".into(), card.mdcsum().into(), card.clone());
+            if role == WorkerType::Decode {
+                set.chat_engine = Some(chat_engine());
+            }
+            manager
+                .commit_discovery_group(key, key, set, vec![(key.into(), card.clone())], vec![])
+                .unwrap();
+            update_http_endpoints(service.clone(), ModelUpdate::Added(card)).unwrap();
+        };
+        let remove = |key: &str| {
+            let removed = manager.remove_discovery_group(key).unwrap();
+            update_http_endpoints(
+                service.clone(),
+                ModelUpdate::Removed(removed.representative),
+            )
+            .unwrap();
+        };
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let token = CancellationToken::new();
+        let server = service.spawn_with_listener(token.clone(), listener).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let check = async |expected: u16, departed: bool| {
+            for stream in [false, true] {
+                let response = client.post(&url).json(&serde_json::json!({"model":"pd","stream":stream,"messages":[{"role":"user","content":"hello"}]})).send().await.unwrap();
+                assert_eq!(response.status().as_u16(), expected);
+                if expected == 503 {
+                    assert!(!response.headers().contains_key("retry-after"));
+                    if departed {
+                        assert_eq!(
+                            response.json::<serde_json::Value>().await.unwrap()["type"],
+                            "model_temporarily_unavailable"
+                        );
+                    }
+                }
+            }
+        };
+        register("prefill", WorkerType::Prefill, WorkerType::Decode);
+        // An already open shared route can receive traffic while decode is starting.
+        service
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+        check(503, false).await;
+        register("decode", WorkerType::Decode, WorkerType::Prefill);
+        check(200, false).await;
+        remove("prefill");
+        check(503, false).await;
+        pause();
+        advance(Duration::from_secs(601)).await;
+        resume();
+        check(503, false).await;
+        register("prefill", WorkerType::Prefill, WorkerType::Decode);
+        check(200, false).await;
+        remove("decode");
+        check(503, true).await;
+        register("decode", WorkerType::Decode, WorkerType::Prefill);
+        check(200, false).await;
+        remove("decode");
+        pause();
+        advance(Duration::from_secs(181)).await;
+        resume();
+        check(503, true).await;
+        pause();
+        advance(Duration::from_secs(420)).await;
+        resume();
+        check(404, false).await;
+        register("prefill-b", WorkerType::Prefill, WorkerType::Decode);
+        remove("prefill-b"); // Publishing a partial topology must preserve expiry.
+        check(404, false).await;
+        remove("prefill"); // Losing a different endpoint must not renew the expired deadline.
+        check(404, false).await;
+        register("prefill", WorkerType::Prefill, WorkerType::Decode);
+        register("decode", WorkerType::Decode, WorkerType::Prefill);
+        register("prefill-b", WorkerType::Prefill, WorkerType::Decode);
+        remove("decode");
+        check(503, true).await;
+        remove("prefill-b");
+        check(503, true).await;
+        remove("prefill");
+        check(503, true).await;
+        register("prefill", WorkerType::Prefill, WorkerType::Decode);
+        check(503, true).await;
+        register("decode", WorkerType::Decode, WorkerType::Prefill);
+        check(200, false).await;
+        service
+            .enable_model_endpoint(EndpointType::Chat, false)
+            .unwrap();
+        remove("decode");
+        check(404, false).await;
+        token.cancel();
+        server.await.unwrap().unwrap();
     }
 
     /// A LoRA adapter card is a clone of its base model's card, so it carries

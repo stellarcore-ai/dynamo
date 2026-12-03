@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::discovery::InferenceEndpoint;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
@@ -676,7 +677,7 @@ impl ErrorMessage {
 
     pub(super) fn departed_model(model: &str) -> ErrorResponse {
         let (status, mut error) = Self::service_unavailable_with_body(format!(
-            "Model `{model}` is temporarily unavailable after its workers left. Please retry shortly."
+            "Model `{model}` is temporarily unavailable after its serving workers left. Please retry shortly."
         ));
         error.error_type = Self::DEPARTED_MODEL_TYPE.to_owned();
         (status, error)
@@ -2678,7 +2679,7 @@ async fn handler_chat_completions(
     }
     let resolved_model = resolve_request_model(&request.inner.model, template.as_ref());
     if !resolved_model.is_empty()
-        && let Err(error) = check_model_serving_ready(&state, resolved_model)
+        && let Err(error) = ready_model(&state, resolved_model, InferenceEndpoint::Chat)
     {
         lifecycle_request.record_session(&request_id, None);
         terminal.finish(terminal_outcome_for_error_response(&error));
@@ -3820,7 +3821,7 @@ async fn chat_completions(
     // Selected once: the Beam request normalization below reads this engine's parsing
     // options and dispatch uses this same engine, so the two cannot disagree on the
     // worker set when one served name fronts Beam and non-Beam pools.
-    let (engine, parsing_options) = ready_model(&state, &model)
+    let (engine, parsing_options) = ready_model(&state, &model, InferenceEndpoint::Chat)
         .and_then(|selected| selected.ok_or_else(ErrorMessage::model_not_found))
         .and_then(|selected| {
             selected
@@ -4366,7 +4367,7 @@ async fn handler_responses(
         template.as_ref(),
     );
     if !resolved_model.is_empty() {
-        check_model_serving_ready(&state, resolved_model)?;
+        ready_model(&state, resolved_model, InferenceEndpoint::Chat)?;
     }
 
     if !state.nvext_enabled() {
@@ -4608,7 +4609,7 @@ async fn responses(
 
     tracing::trace!("Getting chat completions engine for model: {}", model);
 
-    let (engine, parsing_options) = ready_model(&state, &model)
+    let (engine, parsing_options) = ready_model(&state, &model, InferenceEndpoint::Chat)
         .and_then(|selected| selected.ok_or_else(ErrorMessage::model_not_found))
         .and_then(|selected| {
             selected
@@ -5026,15 +5027,16 @@ pub(crate) fn check_model_serving_ready(
     state: &Arc<service_v2::State>,
     model_name: &str,
 ) -> Result<(), ErrorResponse> {
-    ready_model(state, model_name).map(|_| ())
+    ready_model(state, model_name, InferenceEndpoint::Model).map(|_| ())
 }
 
 /// Select the model and check its readiness in the same committed snapshot.
 pub(super) fn ready_model(
     state: &Arc<service_v2::State>,
     model_name: &str,
+    endpoint: InferenceEndpoint<'_>,
 ) -> Result<Option<Arc<crate::discovery::Model>>, ErrorResponse> {
-    let model = match state.manager().serving_model(model_name) {
+    let model = match state.manager().serving_model(model_name, endpoint) {
         Ok(model) => model,
         Err(crate::discovery::ModelManagerError::ModelUnavailable(_)) => {
             return Err(ErrorMessage::departed_model(model_name));

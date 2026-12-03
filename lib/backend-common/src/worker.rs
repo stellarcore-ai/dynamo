@@ -444,6 +444,8 @@ pub struct Worker {
     engine: EngineKind,
     config: WorkerConfig,
     state: LifecycleState,
+    /// The base model card published by this worker, independent of its request endpoint.
+    registered_model_endpoint: Option<dynamo_runtime::component::Endpoint>,
     /// Gates administrative engine routes so they cannot run before the serving
     /// endpoint is registered or after shutdown begins. Concurrent read guards
     /// let independent routes run in parallel while shutdown waits for accepted
@@ -488,6 +490,7 @@ impl Worker {
             engine,
             config,
             state: LifecycleState::Init,
+            registered_model_endpoint: None,
             engine_route_lifecycle: Arc::new(tokio::sync::RwLock::new(
                 EngineRouteLifecycle::Starting,
             )),
@@ -513,7 +516,7 @@ impl Worker {
     ///
     /// Shutdown sequence (mirrors `graceful_shutdown_with_discovery` in
     /// `components/src/dynamo/common/utils/graceful_shutdown.py`):
-    ///   1. `endpoint.unregister_endpoint_instance()` — router stops routing.
+    ///   1. Withdraw the request endpoint and this worker's base model card from discovery.
     ///   2. Sleep `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` (default 5s) to
     ///      let in-flight router decisions complete.
     ///   3. Poll `engine.is_quiescent()` until it returns true or the drain
@@ -667,6 +670,8 @@ impl Worker {
         // Final safety net: guarantee engine.cleanup() runs if start()
         // succeeded. No-op if cleanup already ran via the orchestrator.
         runtime.mark_shutting_down();
+        // Startup can fail after attach but before the endpoint enters its serve loop.
+        self.withdraw_model_card().await;
         self.cleanup_once().await;
 
         outcome
@@ -976,7 +981,16 @@ impl Worker {
         } else {
             tracing::info!("Endpoint unregistered from discovery");
         }
+        self.withdraw_model_card().await;
         self.run_engine_shutdown_steps().await;
+    }
+
+    async fn withdraw_model_card(&mut self) {
+        if let Some(endpoint) = self.registered_model_endpoint.take()
+            && let Err(error) = LocalModel::detach_from_endpoint(&endpoint, None).await
+        {
+            tracing::warn!(%error, "Could not withdraw the worker's base model card");
+        }
     }
 
     /// Start the engine exactly once. `Worker::run` consumes `self`, so all
@@ -1102,6 +1116,7 @@ impl Worker {
                     format!("model attach: {e}"),
                 )
             })?;
+        self.registered_model_endpoint = Some(endpoint.clone());
         tracing::debug!("model registered with discovery");
 
         self.register_engine_controls(&endpoint).await?;

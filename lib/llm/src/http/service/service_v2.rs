@@ -551,7 +551,7 @@ impl Drop for InflightPermit {
 
 #[derive(Default, Debug)]
 struct StateFlags {
-    chat_endpoints_enabled: AtomicBool,
+    chat_endpoints_enabled: AtomicU8,
     cmpl_endpoints_enabled: AtomicBool,
     embeddings_endpoints_enabled: AtomicBool,
     classify_endpoints_enabled: AtomicBool,
@@ -569,10 +569,17 @@ struct StateFlags {
     batch_endpoints_enabled: AtomicBool,
 }
 
+// Discovery can withdraw the process-wide chat route before the named model's
+// grace period ends. Explicit enable/disable calls continue to take precedence.
+const CHAT_DISCOVERY_WITHDRAWN: u8 = 2;
+
 impl StateFlags {
-    pub fn get(&self, endpoint_type: &EndpointType) -> bool {
+    pub fn get(&self, endpoint_type: &EndpointType, manager: &ModelManager) -> bool {
         match endpoint_type {
-            EndpointType::Chat => self.chat_endpoints_enabled.load(Ordering::Relaxed),
+            EndpointType::Chat => match self.chat_endpoints_enabled.load(Ordering::Relaxed) {
+                CHAT_DISCOVERY_WITHDRAWN => manager.chat_in_grace(),
+                enabled => enabled != 0,
+            },
             EndpointType::Completion => self.cmpl_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Embedding => self.embeddings_endpoints_enabled.load(Ordering::Relaxed),
             EndpointType::Classify => self.classify_endpoints_enabled.load(Ordering::Relaxed),
@@ -599,7 +606,7 @@ impl StateFlags {
         match endpoint_type {
             EndpointType::Chat => self
                 .chat_endpoints_enabled
-                .store(enabled, Ordering::Relaxed),
+                .store(u8::from(enabled), Ordering::Relaxed),
             EndpointType::Completion => self
                 .cmpl_endpoints_enabled
                 .store(enabled, Ordering::Relaxed),
@@ -668,7 +675,7 @@ impl State {
             service_observer: Arc::new(ServiceObserver::default()),
             nvext_enabled: config.nvext_enabled,
             flags: StateFlags {
-                chat_endpoints_enabled: AtomicBool::new(false),
+                chat_endpoints_enabled: AtomicU8::new(0),
                 cmpl_endpoints_enabled: AtomicBool::new(false),
                 embeddings_endpoints_enabled: AtomicBool::new(false),
                 classify_endpoints_enabled: AtomicBool::new(false),
@@ -797,9 +804,9 @@ impl State {
             ),
         ];
         routes.iter().any(|(has_engine, _)| *has_engine)
-            && routes
-                .iter()
-                .all(|(has_engine, endpoint)| !*has_engine || self.flags.get(endpoint))
+            && routes.iter().all(|(has_engine, endpoint)| {
+                !*has_engine || self.flags.get(endpoint, &self.manager)
+            })
     }
 
     pub fn start_draining(&self) {
@@ -1373,9 +1380,25 @@ impl HttpService {
         Ok(())
     }
 
+    pub(crate) fn withdraw_discovered_endpoint(&self, endpoint_type: EndpointType) -> Result<()> {
+        if endpoint_type == EndpointType::Chat {
+            // A route already disabled by its caller must stay disabled.
+            let _ = self.state.flags.chat_endpoints_enabled.compare_exchange(
+                u8::from(true),
+                CHAT_DISCOVERY_WITHDRAWN,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+
+            Ok(())
+        } else {
+            self.enable_model_endpoint(endpoint_type, false)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn model_endpoint_enabled(&self, endpoint_type: EndpointType) -> bool {
-        self.state.flags.get(&endpoint_type)
+        self.state.flags.get(&endpoint_type, &self.state.manager)
     }
 }
 
@@ -2068,7 +2091,7 @@ impl HttpServiceConfigBuilder {
                     let state: Arc<State> = state_route.clone();
                     async move {
                         // Check if the endpoint is enabled
-                        let enabled = state.flags.get(&endpoint_type);
+                        let enabled = state.flags.get(&endpoint_type, &state.manager);
                         if enabled {
                             Ok(next.run(req).await)
                         } else {
@@ -2801,7 +2824,7 @@ mod tests {
             error.to_string(),
             "batch endpoint availability is fixed when the HTTP service is built"
         );
-        assert!(!disabled.state.flags.get(&EndpointType::Batch));
+        assert!(!disabled.model_endpoint_enabled(EndpointType::Batch));
 
         let enabled = HttpService::builder()
             .enable_batch_endpoints(true)
@@ -2814,7 +2837,7 @@ mod tests {
             error.to_string(),
             "batch endpoint availability is fixed when the HTTP service is built"
         );
-        assert!(enabled.state.flags.get(&EndpointType::Batch));
+        assert!(enabled.model_endpoint_enabled(EndpointType::Batch));
     }
 
     /// Actual HTTP docs must use the service flags and response-key configuration.

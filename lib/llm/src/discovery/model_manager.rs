@@ -127,18 +127,45 @@ pub enum ModelManagerError {
 /// implausible while keeping the value readable in Grafana dropdowns.
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+pub(crate) enum InferenceEndpoint<'a> {
+    Model,
+    Chat,
+    Generate(&'a str),
+}
+
+impl InferenceEndpoint<'_> {
+    fn registered(self, model: &Model) -> bool {
+        match self {
+            Self::Model => true,
+            Self::Chat => model.has_chat_engine(),
+            Self::Generate(capability) => model.has_generate_engine_for_capability(capability),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 struct WorkerLoss {
-    // Some only after the last group leaves. Keep format history across a
-    // partial PD teardown, where the final group might have no Generate engine.
-    departed_at: Option<tokio::time::Instant>,
     canonical_name: String,
-    generate_capabilities: HashSet<String>,
+    model_since: Option<tokio::time::Instant>,
+    chat_since: Option<tokio::time::Instant>,
+    generate_since: HashMap<String, tokio::time::Instant>,
+}
+
+impl WorkerLoss {
+    fn since(&self, endpoint: InferenceEndpoint<'_>) -> Option<tokio::time::Instant> {
+        match endpoint {
+            InferenceEndpoint::Model => self.model_since,
+            InferenceEndpoint::Chat => self.chat_since,
+            InferenceEndpoint::Generate(capability) => self.generate_since.get(capability).copied(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct CommittedCatalog {
     worker_losses: HashMap<String, WorkerLoss>,
+    latest_chat_loss: Option<tokio::time::Instant>,
     models: Arc<HashMap<String, Arc<Model>>>,
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     aliases: Arc<HashMap<String, String>>,
@@ -344,46 +371,70 @@ impl ModelManager {
         let previous = self.catalog.load();
         let now = tokio::time::Instant::now();
         let mut worker_losses = previous.worker_losses.clone();
-        worker_losses.retain(|name, loss| match loss.departed_at {
-            Some(time) => {
-                now.duration_since(time) < self.model_unavailable_grace
-                    && !models.contains_key(name)
-            }
-            None => models.contains_key(name) || workers_left,
-        });
-        if workers_left && !self.model_unavailable_grace.is_zero() {
+        if workers_left {
             for (name, model) in previous.models.iter() {
-                let remaining = models.get(name);
-                if remaining
-                    .is_some_and(|current| current.worker_set_count() >= model.worker_set_count())
-                {
+                let current = models.get(name);
+                if current.is_some_and(|m| m.worker_set_count() >= model.worker_set_count()) {
                     continue;
                 }
                 let loss = worker_losses
                     .entry(name.clone())
                     .or_insert_with(|| WorkerLoss {
-                        departed_at: None,
                         canonical_name: previous.aliases.get(name).unwrap_or(name).clone(),
-                        generate_capabilities: HashSet::new(),
+                        ..Default::default()
                     });
+                if current.is_none() {
+                    loss.model_since.get_or_insert(now);
+                }
+                if model.has_chat_engine() && !current.is_some_and(|m| m.has_chat_engine()) {
+                    loss.chat_since.get_or_insert(now);
+                }
                 for set in model
                     .worker_sets()
                     .into_iter()
                     .filter(|set| set.has_generate_engine())
                 {
-                    loss.generate_capabilities.extend(
-                        set.card()
-                            .runtime_config
-                            .runtime_data
-                            .keys()
-                            .filter(|key| set.supports_runtime_capability(key))
-                            .cloned(),
-                    );
+                    for capability in set.card().runtime_config.runtime_data.keys() {
+                        if set.supports_runtime_capability(capability)
+                            && !current
+                                .is_some_and(|m| m.has_generate_engine_for_capability(capability))
+                        {
+                            loss.generate_since.entry(capability.clone()).or_insert(now);
+                        }
+                    }
                 }
-                loss.departed_at = remaining.is_none().then_some(now);
             }
         }
+        // A returning prefill group restores the model name but cannot clear a
+        // decode endpoint's deadline. Removing that prefill group cannot renew it.
+        worker_losses.retain(|name, loss| {
+            let current = models.get(name);
+            if !workers_left && current.is_none() && previous.models.contains_key(name) {
+                return false; // Explicit unregister.
+            }
+            let fresh = |since| now.duration_since(since) < self.model_unavailable_grace;
+            loss.model_since = loss.model_since.filter(|&t| fresh(t) && current.is_none());
+            // For a partially registered model, keep expired endpoints distinguishable
+            // from endpoints that have never started. The former return 404; the latter
+            // can still be waiting for the other half of a disaggregated deployment.
+            loss.chat_since = loss
+                .chat_since
+                .filter(|&t| current.map_or_else(|| fresh(t), |m| !m.has_chat_engine()));
+            loss.generate_since.retain(|cap, time| {
+                current.map_or_else(
+                    || fresh(*time),
+                    |m| !m.has_generate_engine_for_capability(cap),
+                )
+            });
+            loss.model_since.is_some()
+                || loss.chat_since.is_some()
+                || !loss.generate_since.is_empty()
+        });
         self.catalog.store(Arc::new(CommittedCatalog {
+            latest_chat_loss: worker_losses
+                .values()
+                .filter_map(|loss| loss.chat_since)
+                .max(),
             worker_losses,
             models: Arc::new(models),
             cards: Arc::new(cards),
@@ -534,20 +585,38 @@ impl ModelManager {
     }
 
     /// Lookup for inference, distinct from discovery membership and model listing.
-    pub(crate) fn serving_model(&self, name: &str) -> Result<Arc<Model>, ModelManagerError> {
+    pub(crate) fn serving_model(
+        &self,
+        name: &str,
+        endpoint: InferenceEndpoint<'_>,
+    ) -> Result<Arc<Model>, ModelManagerError> {
         let catalog = self.catalog.load();
-        catalog.models.get(name).cloned().ok_or_else(|| {
-            if catalog
-                .worker_losses
-                .get(name)
-                .and_then(|loss| loss.departed_at)
-                .is_some_and(|time| time.elapsed() < self.model_unavailable_grace)
-            {
+        if let Some(since) = catalog
+            .worker_losses
+            .get(name)
+            .and_then(|loss| loss.since(endpoint))
+        {
+            return Err(if since.elapsed() < self.model_unavailable_grace {
                 ModelManagerError::ModelUnavailable(name.to_owned())
             } else {
                 ModelManagerError::ModelNotFound(name.to_owned())
-            }
-        })
+            });
+        }
+        // An incomplete topology that has never served the endpoint is still starting.
+        // Let the normal readiness check return its not-ready response.
+        catalog
+            .models
+            .get(name)
+            .filter(|model| endpoint.registered(model) || !model.has_ready_workers())
+            .cloned()
+            .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))
+    }
+
+    pub(crate) fn chat_in_grace(&self) -> bool {
+        self.catalog
+            .load()
+            .latest_chat_loss
+            .is_some_and(|since| since.elapsed() < self.model_unavailable_grace)
     }
 
     /// Committed primary models with their aliases, sorted by name.
@@ -1454,9 +1523,8 @@ impl ModelManager {
             .values()
             .filter(|entry| {
                 entry
-                    .departed_at
+                    .since(InferenceEndpoint::Generate(capability))
                     .is_some_and(|time| time.elapsed() < self.model_unavailable_grace)
-                    && entry.generate_capabilities.contains(capability)
             })
             .map(|entry| entry.canonical_name.clone())
             .collect::<std::collections::BTreeSet<_>>()
@@ -4209,6 +4277,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn each_generate_format_has_its_own_departure_deadline() {
+        let mut manager = ModelManager::new();
+        manager.model_unavailable_grace = Duration::from_secs(10);
+        let register = |key: &str, format: &str| {
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.runtime_config
+                .runtime_data
+                .insert(format.into(), true.into());
+            let set = WorkerSet::new("ns".into(), card.mdcsum().into(), card)
+                .with_generate_engine(Arc::new(UncalledEngine));
+            assert!(manager.add_worker_set("model", key, set));
+        };
+        let lookup = |format| manager.serving_model("model", InferenceEndpoint::Generate(format));
+        register("a", "first");
+        register("b", "first");
+        register("c", "second");
+        manager.remove_worker_set("model", "a").unwrap();
+        assert!(lookup("first").is_ok());
+        manager.remove_worker_set("model", "b").unwrap();
+        assert!(matches!(
+            lookup("first"),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        assert!(lookup("second").is_ok());
+        assert!(matches!(
+            lookup("never-served"),
+            Err(ModelManagerError::ModelNotFound(_))
+        ));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        manager.remove_worker_set("model", "c").unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(matches!(
+            lookup("first"),
+            Err(ModelManagerError::ModelNotFound(_))
+        ));
+        assert!(matches!(
+            lookup("second"),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        register("b", "first");
+        assert!(lookup("first").is_ok());
+        assert!(matches!(
+            lookup("second"),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn discovery_retains_primary_and_alias_until_grace_expires() {
         let mut manager = ModelManager::new();
         for seconds in [0, 7] {
@@ -4226,13 +4342,17 @@ mod tests {
                 )
                 .unwrap();
             for name in ["primary", "alias"] {
-                assert!(manager.serving_model(name).is_ok());
+                assert!(
+                    manager
+                        .serving_model(name, InferenceEndpoint::Model)
+                        .is_ok()
+                );
             }
             manager.remove_discovery_group("group").unwrap();
             if seconds > 0 {
                 for name in ["primary", "alias"] {
                     assert!(matches!(
-                        manager.serving_model(name),
+                        manager.serving_model(name, InferenceEndpoint::Model),
                         Err(ModelManagerError::ModelUnavailable(_))
                     ));
                 }
@@ -4240,7 +4360,7 @@ mod tests {
             }
             for name in ["primary", "alias"] {
                 assert!(matches!(
-                    manager.serving_model(name),
+                    manager.serving_model(name, InferenceEndpoint::Model),
                     Err(ModelManagerError::ModelNotFound(_))
                 ));
             }

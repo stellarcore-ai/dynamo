@@ -104,7 +104,11 @@ The Rust HTTP server also reads these environment variables, which are not expos
 </ParamField>
 
 <ParamField path="DYN_HTTP_MODEL_UNAVAILABLE_GRACE_SECS" type="integer" default="120">
-When a model loses its last worker, inference requests for that model return HTTP 503 with error type `model_temporarily_unavailable` and no `Retry-After` header. The default two-minute window allows workers to return during a short rolling restart. The model disappears from `/v1/models` immediately so discovery clients see only registered models. Registration restores service as soon as workers are ready. After the window expires, the frontend returns HTTP 404. Set this value to `0` to return 404 immediately. Each frontend tracks its own discovery history in memory.
+For chat and native Generate, the grace period starts when the last worker group providing the requested endpoint or Generate format leaves discovery. Requests return HTTP 503 with type `model_temporarily_unavailable` and no `Retry-After` header until the period expires, then return 404. In a disaggregated deployment, prefill workers can remain registered throughout a decode outage. Removing or restarting them does not restart the decode grace period. If decode workers remain registered but require a missing prefill group, requests return 503 until their topology is ready again.
+
+The grace period starts when discovery reports the departure. On graceful shutdown a Sidecar worker withdraws its endpoint and base model card before draining. With etcd discovery, a crashed worker can remain registered until its lease expires (`ETCD_LEASE_TTL`, default 30 seconds).
+
+The default two-minute window allows a short rolling restart. Set `0` for immediate 404 on endpoint departure. Each frontend tracks its discovery history in memory. A worker's return restores service as soon as the required groups are ready. Departed models are omitted from `/v1/models`.
 </ParamField>
 
 <ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
