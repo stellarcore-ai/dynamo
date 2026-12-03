@@ -22,6 +22,15 @@ use crate::traits::DistributedRuntimeProvider;
 /// Default interval for periodic reconciliation of instance_avail with instance_source
 const DEFAULT_INHIBITED_DURATION_SECS: u64 = 5;
 
+static WORKER_DEADLINE_THRESHOLD: LazyLock<u32> = LazyLock::new(|| {
+    let raw = std::env::var(env_runtime::DYN_RUNTIME_WORKER_DEADLINE_THRESHOLD).ok();
+    worker_deadline_threshold(raw.as_deref())
+});
+
+fn worker_deadline_threshold(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.trim().parse().ok()).unwrap_or(3)
+}
+
 /// Request-path overload is a short-lived routing hint. A worker is probed
 /// again after this cooldown if no authoritative load update arrives first.
 const REQUEST_PATH_OVERLOAD_COOLDOWN: Duration = Duration::from_secs(1);
@@ -351,7 +360,8 @@ impl RoutingInstances {
 #[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
-    update_lock: StdMutex<()>,
+    // This mutex serializes streak changes with routing snapshot updates.
+    deadline_streaks: StdMutex<HashMap<u64, u32>>,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
 }
 
@@ -363,7 +373,7 @@ impl RoutingInstancesState {
         (
             Self {
                 snapshot: ArcSwap::from_pointee(snapshot),
-                update_lock: StdMutex::new(()),
+                deadline_streaks: StdMutex::new(HashMap::new()),
                 instance_avail_tx,
             },
             instance_avail_rx,
@@ -383,7 +393,7 @@ impl RoutingInstancesState {
     }
 
     fn reconcile_expired_request_overloads(&self, now: Instant) {
-        let _guard = self.update_lock.lock().unwrap();
+        let _guard = self.deadline_streaks.lock().unwrap();
         let current = self.snapshot.load();
         if !current.has_expired_request_overload(now) {
             return;
@@ -399,17 +409,47 @@ impl RoutingInstancesState {
 
     fn update(
         &self,
-        update: impl FnOnce(&RoutingInstances) -> RoutingInstances,
+        update: impl FnOnce(&RoutingInstances, &mut HashMap<u64, u32>) -> Option<RoutingInstances>,
         publish_routable_ids: bool,
     ) -> Arc<RoutingInstances> {
-        let _guard = self.update_lock.lock().unwrap();
-        let current = self.snapshot.load();
-        let next = Arc::new(update(&current).sharing_overloaded_ids(&current));
+        let mut streaks = self.deadline_streaks.lock().unwrap();
+        let current = self.snapshot.load_full();
+        let Some(next) = update(&current, &mut streaks) else {
+            return current;
+        };
+        let next = Arc::new(next.sharing_overloaded_ids(&current));
         self.snapshot.store(next.clone());
         if publish_routable_ids {
             self.publish_routable_ids(&next);
         }
         next
+    }
+
+    fn record_deadline(&self, instance_id: u64, threshold: u32) {
+        if threshold == 0 {
+            return;
+        }
+        self.update(
+            |current, streaks| {
+                if !current.routable_id_set.contains(&instance_id) {
+                    return None;
+                }
+                let count = streaks.entry(instance_id).or_default();
+                *count = count.saturating_add(1);
+                if *count < threshold {
+                    return None;
+                }
+                tracing::warn!(
+                    instance_id,
+                    consecutive_deadlines = *count,
+                    threshold,
+                    routing_event = "worker_inhibited",
+                    "inhibiting worker after repeated request deadlines"
+                );
+                Some(current.report_instance_down(instance_id))
+            },
+            true,
+        );
     }
 
     fn publish_routable_ids(&self, routing_instances: &RoutingInstances) {
@@ -439,7 +479,10 @@ impl RoutingInstancesState {
     }
 
     fn report_instance_down(&self, instance_id: u64) {
-        self.update(|current| current.report_instance_down(instance_id), true);
+        self.update(
+            |current, _| Some(current.report_instance_down(instance_id)),
+            true,
+        );
     }
 
     fn set_overloaded_instances(&self, overloaded_instance_ids: &[u64]) -> bool {
@@ -447,7 +490,7 @@ impl RoutingInstancesState {
             .iter()
             .copied()
             .collect::<HashSet<_>>();
-        let _guard = self.update_lock.lock().unwrap();
+        let _guard = self.deadline_streaks.lock().unwrap();
         let current = self.snapshot.load();
         let next = Arc::new(
             current
@@ -470,7 +513,7 @@ impl RoutingInstancesState {
     }
 
     fn mark_overloaded_until(&self, instance_id: u64, deadline: Instant) {
-        let _guard = self.update_lock.lock().unwrap();
+        let _guard = self.deadline_streaks.lock().unwrap();
         let current = self.snapshot.load();
         let next = Arc::new(
             current
@@ -491,21 +534,28 @@ impl RoutingInstancesState {
 
         let removed_ids = removed_instance_ids.iter().copied().collect::<HashSet<_>>();
         self.update(
-            move |current| current.clear_overloaded_for_removed(&removed_ids),
+            move |current, _| Some(current.clear_overloaded_for_removed(&removed_ids)),
             false,
         );
     }
 
     fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
         self.update(
-            move |current| current.reconcile_discovered(discovered_ids),
+            move |current, streaks| {
+                let next = current.reconcile_discovered(discovered_ids);
+                streaks.retain(|id, _| next.discovered_ids.binary_search(id).is_ok());
+                Some(next)
+            },
             true,
         )
     }
 
     #[cfg(any(test, feature = "testing"))]
     fn override_routable_ids(&self, ids: Vec<u64>) {
-        self.update(move |current| current.override_routable_ids(ids), true);
+        self.update(
+            move |current, _| Some(current.override_routable_ids(ids)),
+            true,
+        );
     }
 }
 
@@ -818,6 +868,23 @@ impl Client {
                 result = discovered.changed() => result?,
                 result = available.changed() => result?,
             }
+        }
+    }
+
+    pub(crate) fn record_request_deadline(&self, instance_id: u64) {
+        if !self.reconcile_interval.is_zero() {
+            self.routing_instances
+                .record_deadline(instance_id, *WORKER_DEADLINE_THRESHOLD);
+        }
+    }
+
+    pub(crate) fn record_request_success(&self, instance_id: u64) {
+        if !self.reconcile_interval.is_zero() && *WORKER_DEADLINE_THRESHOLD != 0 {
+            self.routing_instances
+                .deadline_streaks
+                .lock()
+                .unwrap()
+                .remove(&instance_id);
         }
     }
 
@@ -1626,6 +1693,47 @@ mod tests {
         assert!(avail.contains(&3), "Instance 3 should still be available");
 
         rt.shutdown();
+    }
+
+    #[test]
+    fn worker_deadline_threshold_defaults_and_opt_out() {
+        for raw in [None, Some("-1"), Some(""), Some("4294967296")] {
+            assert_eq!(worker_deadline_threshold(raw), 3);
+        }
+        assert_eq!(worker_deadline_threshold(Some(" 2 ")), 2);
+        let disabled = worker_deadline_threshold(Some("0"));
+        assert_eq!(disabled, 0);
+        let (state, _watcher) = RoutingInstancesState::new(vec![1]);
+        for _ in 0..4 {
+            state.record_deadline(1, disabled);
+        }
+        assert_eq!(state.routable_ids(), vec![1]);
+    }
+
+    #[test]
+    fn deadline_streaks_are_worker_local_and_follow_discovery_membership() {
+        let (state, _watcher) = RoutingInstancesState::new(vec![1, 2]);
+        state.record_deadline(1, 3);
+        state.record_deadline(2, 3);
+        state.record_deadline(1, 3);
+        assert_eq!(state.routable_ids(), vec![1, 2]);
+        state.record_deadline(1, 3);
+        assert_eq!(state.routable_ids(), vec![2]);
+
+        // Reconciliation readmits a live worker without claiming a successful request.
+        state.reconcile_discovered(vec![1, 2]);
+        state.record_deadline(1, 3);
+        assert_eq!(state.routable_ids(), vec![2]);
+
+        // A removed instance cannot be resurrected by a late in-flight result.
+        state.reconcile_discovered(vec![2]);
+        state.record_deadline(1, 3);
+        state.reconcile_discovered(vec![1, 2]);
+        state.record_deadline(1, 3);
+        state.record_deadline(2, 3);
+        assert_eq!(state.routable_ids(), vec![1, 2]);
+        state.record_deadline(2, 3);
+        assert_eq!(state.routable_ids(), vec![1]);
     }
 
     #[tokio::test]

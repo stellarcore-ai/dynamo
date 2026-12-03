@@ -357,6 +357,19 @@ For image edits, these limits apply alongside the
 
 ## Fault tolerance
 
+<ParamField path="DYN_RUNTIME_WORKER_DEADLINE_THRESHOLD" type="integer" default="3">
+  With router fault detection enabled, temporarily inhibit a worker on its third consecutive
+  engine-reported request deadline. Three tolerates one or two slow requests while bounding
+  repeated dispatch to a stalled worker. Set a positive count to change the threshold, or
+  `0` to disable this detector. Invalid values use 3. Restart the routing process after changing it.
+  Each local routing view counts each request once per worker, in observed completion order.
+  A nonempty, error-free response that completes clears that worker's streak. Requests ending
+  in a deadline still receive the deadline error. With no routable worker, new inference requests
+  receive 503. Discovery reconciliation can readmit the worker; the next deadline trips again
+  until a successful response clears the streak. Removing the worker from discovery discards its streak.
+  `DYN_RUNTIME_INHIBITED_DURATION_SECS=0` disables local inhibition, including this detector.
+</ParamField>
+
 <ParamField path="DYN_RUNTIME_INHIBITED_DURATION_SECS" type="integer" default="5">
   Maximum number of seconds that a runtime client locally removes a worker from normal routing after
   a request-path failure while service discovery propagates the worker state. Set to `0` to disable

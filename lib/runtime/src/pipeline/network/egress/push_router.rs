@@ -1923,6 +1923,10 @@ where
                                 self.client.mark_overloaded_immediate(instance_id);
                             }
                         }
+                    } else if find_worker_error(err.as_ref(), DynamoError::is_request_deadline)
+                        .is_some()
+                    {
+                        self.client.record_request_deadline(instance_id);
                     } else if is_inhibited(err.as_ref()) {
                         tracing::debug!(
                             "Reporting instance {instance_id} down due to error: {err}"
@@ -1941,17 +1945,28 @@ where
         let engine_ctx = stream.context();
         let client = self.client.clone();
         let client_for_timeout = self.client.clone();
-        let stream = stream.map(move |res| {
-            if let Some(err) = res.err()
-                && is_inhibited(&err)
-            {
-                tracing::debug!(
-                    "Reporting instance {instance_id} down due to migratable error: {err}"
-                );
-                client.report_instance_down(instance_id);
+        let response_ctx = engine_ctx.clone();
+        let stream = async_stream::stream! {
+            let mut stream = stream;
+            let mut received_item = false;
+            let mut failed = false;
+            while let Some(item) = stream.next().await {
+                received_item = true;
+                if let Some(err) = item.err() {
+                    if !failed && find_worker_error(&err, DynamoError::is_request_deadline).is_some() {
+                        client.record_request_deadline(instance_id);
+                    } else if is_inhibited(&err) {
+                        client.report_instance_down(instance_id);
+                    }
+                    failed = true;
+                }
+                yield item;
             }
-            res
-        });
+            // A partial chunk, a dropped stream or empty EOF does not prove success.
+            if received_item && !failed && !response_ctx.is_stopped() && !response_ctx.is_killed() {
+                client.record_request_success(instance_id);
+            }
+        };
 
         let stream: Pin<Box<dyn Stream<Item = U> + Send>> =
             if let Some(timeout) = self.response_timeout {
