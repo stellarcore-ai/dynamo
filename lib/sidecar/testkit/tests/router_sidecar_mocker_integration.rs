@@ -609,7 +609,11 @@ async fn worker_cancel_and_consumer_drop_release_only_the_target<F: ProcessFixtu
 
 #[tokio::test]
 async fn sglang_sigterm_withdraws_prefill_card_before_drain() {
-    let env = Environment::new().await;
+    let mut env = Environment::new().await;
+    env.child_env.extend([
+        ("DYN_PREFILL_DRAIN_TIMEOUT_S", "4"),
+        ("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "10"),
+    ]);
     let mode = DisaggregationMode::Prefill;
     let mut peer = sglang::Fixture::start(
         Controller::default(),
@@ -634,7 +638,54 @@ async fn sglang_sigterm_withdraws_prefill_card_before_drain() {
     .expect("the model card must leave discovery before the drain grace expires");
     assert!(child.is_running());
     assert!(child.exit().await.success(), "{}", child.logs());
+    assert!(
+        !child.logs().contains("drain: waiting for prefill"),
+        "{}",
+        child.logs()
+    );
     peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn sglang_sigterm_waits_for_engine_transfers_or_drain_deadline() {
+    for release in [true, false] {
+        let mut env = Environment::new().await;
+        env.child_env.extend([
+            ("DYN_PREFILL_DRAIN_TIMEOUT_S", "2"),
+            ("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "10"),
+        ]);
+        let mode = DisaggregationMode::Prefill;
+        let mut peer = sglang::Fixture::start(
+            Controller::default(),
+            FixtureConfig {
+                model: env.model.clone(),
+                disaggregation_mode: mode,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut load = sglang::Fixture::idle_prefill_load();
+        load[0]["disaggregation"]["prefill_inflight_queue_reqs"] = serde_json::json!(1);
+        peer.set_load(load);
+        let mut child = env.spawn_with_grace::<sglang::Fixture>(&peer.endpoint(), mode, 0);
+        let _router = env.ready("prefill").await;
+        child.signal(libc::SIGTERM);
+        bounded("worker entered prefill drain", async {
+            while !child.logs().contains("drain: waiting for prefill") {
+                assert!(child.is_running(), "{}", child.logs());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if release {
+            peer.set_load(sglang::Fixture::idle_prefill_load());
+        }
+        assert!(child.exit().await.success(), "{}", child.logs());
+        let logs = child.logs();
+        assert_eq!(logs.contains("drain: exited (quiescent"), release, "{logs}");
+        assert_eq!(logs.contains("drain: timed out"), !release, "{logs}");
+        peer.shutdown().await;
+    }
 }
 
 #[tokio::test]

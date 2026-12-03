@@ -475,7 +475,11 @@ pub async fn abort(
         .map(|_| ())
 }
 
-async fn rpc_with_deadline<T, F>(rpc: &str, deadline: Instant, future: F) -> Result<T, DynamoError>
+pub(crate) async fn rpc_with_deadline<T, F>(
+    rpc: &str,
+    deadline: Instant,
+    future: F,
+) -> Result<T, DynamoError>
 where
     F: Future<Output = Result<T, tonic::Status>>,
 {

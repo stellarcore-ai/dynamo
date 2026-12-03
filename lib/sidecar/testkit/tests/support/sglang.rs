@@ -41,6 +41,7 @@ pub struct Fixture {
     server_info: Arc<Mutex<VecDeque<Value>>>,
     health: watch::Sender<Option<bool>>,
     health_calls: watch::Receiver<usize>,
+    load: Arc<Mutex<Value>>,
     engine_state: watch::Sender<Option<pb::EngineStateSnapshot>>,
     http: Option<http::Peer>,
 }
@@ -59,6 +60,18 @@ impl Fixture {
 
     pub fn http(&self) -> &http::Peer {
         self.http.as_ref().expect("HTTP peer is enabled")
+    }
+
+    pub fn idle_prefill_load() -> Value {
+        serde_json::json!([{
+            "dp_rank": 0, "num_running_reqs": 0, "num_waiting_reqs": 0,
+            "queues": {"grammar": 0, "paused": 0},
+            "disaggregation": {"mode": "prefill", "prefill_bootstrap_queue_reqs": 0, "prefill_inflight_queue_reqs": 0}
+        }])
+    }
+
+    pub fn set_load(&self, load: Value) {
+        *self.load.lock().unwrap() = load;
     }
 
     pub fn respond(&self, request_id: &str, responses: Vec<pb::GenerateResponse>) {
@@ -125,7 +138,9 @@ impl SidecarFixture for Fixture {
             healthy: true,
             ..Default::default()
         }));
+        let load = Arc::new(Mutex::new(Self::idle_prefill_load()));
         let controlled = ControlledService {
+            load: load.clone(),
             inner: service.clone(),
             control,
             scripted: scripted.clone(),
@@ -156,6 +171,7 @@ impl SidecarFixture for Fixture {
             health,
             health_calls,
             engine_state,
+            load,
             http: None,
         }
     }
@@ -388,6 +404,7 @@ struct ControlledService {
     server_info: Arc<Mutex<VecDeque<Value>>>,
     health: watch::Receiver<Option<bool>>,
     health_calls: watch::Sender<usize>,
+    load: Arc<Mutex<Value>>,
     engine_state: watch::Receiver<Option<pb::EngineStateSnapshot>>,
 }
 
@@ -463,6 +480,13 @@ macro_rules! delegate_service {
                 Ok(Response::new(pb::HealthCheckResponse { healthy }))
             }
 
+            async fn get_load(
+                &self,
+                _request: Request<pb::GetLoadRequest>,
+            ) -> Result<Response<pb::GetLoadResponse>, Status> {
+                Ok(Response::new(pb::GetLoadResponse { json_info: self.load.lock().unwrap().to_string() }))
+            }
+
             async fn get_model_info(
                 &self,
                 request: Request<pb::GetModelInfoRequest>,
@@ -507,7 +531,6 @@ delegate_service! {
     tokenize(pb::TokenizeRequest) -> pb::TokenizeResponse;
     detokenize(pb::DetokenizeRequest) -> pb::DetokenizeResponse;
     list_models(pb::ListModelsRequest) -> pb::ListModelsResponse;
-    get_load(pb::GetLoadRequest) -> pb::GetLoadResponse;
     flush_cache(pb::FlushCacheRequest) -> pb::FlushCacheResponse;
     pause_generation(pb::PauseGenerationRequest) -> pb::PauseGenerationResponse;
     continue_generation(pb::ContinueGenerationRequest) -> pb::ContinueGenerationResponse;

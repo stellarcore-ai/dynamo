@@ -940,6 +940,59 @@ fn http_request() -> PreprocessedRequest {
     req
 }
 
+#[tokio::test]
+async fn sglang_prefill_drain_tracks_both_transports_and_engine_transfers() {
+    bounded("prefill drain", async {
+        let mut fixture = sglang_fixture::Fixture::start_http(
+            Controller::default(),
+            FixtureConfig {
+                disaggregation_mode: DisaggregationMode::Prefill,
+                ..Default::default()
+            },
+        )
+        .await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(true));
+
+        let mut grpc = engine
+            .generate(
+                request("mocker-model", vec![11], 1),
+                GenerateContext::new(mock_context(), None),
+            )
+            .await
+            .unwrap();
+        let handoff = grpc.next().await.unwrap().unwrap();
+        assert!(handoff.disaggregated_params.is_some());
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(false));
+        let http = engine
+            .generate(http_request(), GenerateContext::new(mock_context(), None))
+            .await
+            .unwrap();
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(false));
+        assert!(
+            grpc.collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .all(|item| item.is_ok())
+        );
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(false));
+        drop(http);
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(true));
+
+        let mut load = sglang_fixture::Fixture::idle_prefill_load();
+        load[0]["disaggregation"]["prefill_inflight_queue_reqs"] = json!(1);
+        fixture.set_load(load);
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(false));
+        fixture.set_load(json!([]));
+        assert_ne!(engine.is_quiescent().await.unwrap(), Some(true));
+        fixture.set_load(sglang_fixture::Fixture::idle_prefill_load());
+        assert_eq!(engine.is_quiescent().await.unwrap(), Some(true));
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
+}
+
 fn assert_http_completed(outputs: Outputs, request_id: &str) {
     let outputs = outputs.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(outputs.len(), 2);

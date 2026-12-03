@@ -80,8 +80,8 @@ opt-out and lets `run.rs` stay non-generic.
   keep polling until the budget expires. Budget = `DYN_PREFILL_DRAIN_TIMEOUT_S`
   (default 30s) capped at `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
   The default `Ok(None)` never frees KV early — vLLM and TRT-LLM keep it (no
-  reliable idle signal); SGLang overrides it by counting in-flight prefill
-  streams. The mode-gate, poll loop, and SIGTERM/SIGINT ownership live in the
+  reliable idle signal); SGLang checks its in-flight prefill streams and
+  every registered rank’s native request and KV transfer queues. The mode-gate, poll loop, and SIGTERM/SIGINT ownership live in the
   `Worker`.
 - `engine_lost(&self) -> DynamoError` — optional, default never resolves.
   Resolves once the engine can no longer serve. The `Worker` then shuts down

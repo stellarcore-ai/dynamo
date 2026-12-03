@@ -21,11 +21,11 @@ use dynamo_llm::local_model::runtime_config::{
 use dynamo_sidecar_common::{
     EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
 };
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::args::Args;
 use crate::client::{
@@ -48,6 +48,7 @@ pub struct SglangSidecarEngine {
     bootstrap_port: Option<u16>,
     native_http_max_event_bytes: usize,
     state: OnceCell<StartedState>,
+    prefill_requests: TaskTracker,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
     lost: CancellationToken,
@@ -55,6 +56,7 @@ pub struct SglangSidecarEngine {
 }
 
 struct StartedState {
+    dp_ranks: u32,
     pool: Pool,
     native_http: Option<NativeHttp>,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
@@ -228,12 +230,31 @@ impl SglangSidecarEngine {
                 bootstrap_port,
                 native_http_max_event_bytes,
                 state: OnceCell::new(),
+                prefill_requests: TaskTracker::new(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
                 lost_reason: Arc::default(),
             },
             config,
         ))
+    }
+
+    fn track_prefill_stream(
+        &self,
+        mut stream: BoxStream<'static, Result<LLMEngineOutput, DynamoError>>,
+    ) -> BoxStream<'static, Result<LLMEngineOutput, DynamoError>> {
+        if !self.disaggregation_mode.is_prefill() {
+            return stream;
+        }
+        // Count the dispatch before the first poll and through the KV handoff.
+        // Dropping or exhausting either transport's stream releases the token.
+        let token = self.prefill_requests.token();
+        Box::pin(async_stream::stream! {
+            let _token = token;
+            while let Some(item) = stream.next().await {
+                yield item;
+            }
+        })
     }
 
     async fn await_ready(&self, client: &mut Client, deadline: Instant) -> Result<(), DynamoError> {
@@ -347,6 +368,11 @@ impl LLMEngine for SglangSidecarEngine {
         let media_support = client::media_support(&discovery.server_info);
         self.state
             .set(StartedState {
+                dp_ranks: config
+                    .llm
+                    .as_ref()
+                    .and_then(|llm| llm.data_parallel_size)
+                    .unwrap_or(1),
                 pool,
                 native_http,
                 kv_event_sources,
@@ -400,7 +426,11 @@ impl LLMEngine for SglangSidecarEngine {
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
                 )
             })?;
-            return Ok(native_http.generate(native_request, ctx, self.cancel.child_token()));
+            return Ok(self.track_prefill_stream(native_http.generate(
+                native_request,
+                ctx,
+                self.cancel.child_token(),
+            )));
         }
         if request.stop_conditions.max_tokens.is_none() {
             request.stop_conditions.max_tokens = omitted_max_tokens_default(
@@ -436,7 +466,7 @@ impl LLMEngine for SglangSidecarEngine {
         let is_prefill = self.disaggregation_mode.is_prefill();
         let stop_conditions = request.stop_conditions;
 
-        Ok(Box::pin(async_stream::stream! {
+        let stream = async_stream::stream! {
             if ctx.is_stopped() || cancel.is_cancelled() {
                 yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));
                 return;
@@ -595,7 +625,8 @@ impl LLMEngine for SglangSidecarEngine {
                     }
                 }
             }
-        }))
+        };
+        Ok(self.track_prefill_stream(Box::pin(stream)))
     }
 
     async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {
@@ -639,6 +670,27 @@ impl LLMEngine for SglangSidecarEngine {
                 "SGLang Abort RPC failed"
             );
         }
+    }
+
+    async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
+        if !self.prefill_requests.is_empty() {
+            return Ok(Some(false));
+        }
+        let Some(state) = self.state.get() else {
+            return Ok(None);
+        };
+        // Engine-side bootstrap or KV transfers can outlive a cancelled stream.
+        // Query all ranks; unknown load keeps the worker's bounded drain policy.
+        let mut client = state.pool.control_client();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let load = client::rpc_with_deadline(
+            "GetLoad",
+            deadline,
+            client.get_load(pb::GetLoadRequest { dp_rank: None }),
+        )
+        .await?;
+        let idle = crate::drain::prefill_is_idle(&load.into_inner().json_info, state.dp_ranks);
+        Ok(idle.map(|idle| idle && self.prefill_requests.is_empty()))
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

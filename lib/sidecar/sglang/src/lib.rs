@@ -23,6 +23,7 @@ use headless::HeadlessSidecar;
 
 pub mod args;
 pub mod client;
+mod drain;
 pub mod engine;
 mod headless;
 mod native_http;

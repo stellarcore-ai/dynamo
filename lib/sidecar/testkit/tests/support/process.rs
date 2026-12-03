@@ -327,7 +327,6 @@ impl Process {
                 command.env_remove(key);
             }
         }
-        command.envs(env.child_env.iter().copied());
         if from_env {
             command.env("DYN_SIDECAR_GRPC_ENDPOINT", endpoint);
         } else {
@@ -389,6 +388,7 @@ impl Process {
             .env("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "2")
             .env("DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "3")
             .env("DYN_PREFILL_DRAIN_TIMEOUT_S", "0")
+            .envs(env.child_env.iter().copied())
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
             .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
