@@ -86,7 +86,9 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// detection quarantine a healthy worker and make migration resend the request
 /// to every other worker, which would refuse it too.
 ///
-/// Every other failure keeps the outer [`ErrorType::CannotConnect`], so retry
+/// A worker explicitly reporting a request deadline is also reachable. Preserve
+/// its 504 disposition and leave the instance available for other requests.
+/// Other failures keep the outer [`ErrorType::CannotConnect`], so retry
 /// classification of the outer error is unchanged. A typed error from the
 /// worker's prologue is attached as the cause, which consumers reach with the
 /// semantic migration classifier.
@@ -103,6 +105,7 @@ pub(crate) fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoErro
         ));
 
     match error.typed_error {
+        Some(typed) if typed.is_request_deadline() => typed,
         Some(typed)
             if !is_migration_sensitive(&typed) && typed.class() == ErrorClass::InvalidRequest =>
         {

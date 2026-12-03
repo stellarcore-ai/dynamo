@@ -737,6 +737,7 @@ async fn anthropic_messages(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 super::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                false,
             );
         }
         if super::metrics::request_was_rejected(e.as_ref()) {
@@ -1368,13 +1369,13 @@ fn apply_anthropic_nvext_policy(
 
 /// Re-render a backend error event whose semantic failure was already recorded.
 fn anthropic_backend_error_response(error_response: super::openai::ErrorResponse) -> Response {
-    let (status, Json(error)) = error_response;
+    let (status, error) = error_response;
     let error_type = if error.is_overload() {
         "overloaded_error"
     } else {
         anthropic_error_type_for_status(status, "api_error")
     };
-    anthropic_error_unrecorded(status, error_type, error.message())
+    anthropic_error_unrecorded(status, error_type, error.message(), error.is_overload())
 }
 
 /// Build an Anthropic-formatted error response from a canonical
@@ -1405,17 +1406,12 @@ fn anthropic_sanitized_error_with_details_unrecorded(
     } else {
         tracing::debug!(status = %status, "Anthropic {err}: {details}");
     }
-    (
+    anthropic_error_unrecorded(
         status,
-        Json(AnthropicErrorResponse {
-            object_type: "error".to_string(),
-            error: AnthropicErrorBody {
-                error_type: err.anthropic_type().to_string(),
-                message: err.to_string(),
-            },
-        }),
+        err.anthropic_type(),
+        &err.to_string(),
+        matches!(err, SanitizedError::Overloaded),
     )
-        .into_response()
 }
 
 /// Find a request or backend invalid-argument error anywhere in the chain.
@@ -1480,6 +1476,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         status,
         anthropic_error_type_for_class(error.class()),
         error.public_message().unwrap_or(public_message),
+        error.class() == ErrorClass::CapacityExhausted,
     ))
 }
 
@@ -1492,7 +1489,12 @@ fn anthropic_error(
     message: &str,
 ) -> Response {
     super::openai::record_local_failure(class);
-    anthropic_error_unrecorded(status, error_type, message)
+    anthropic_error_unrecorded(
+        status,
+        error_type,
+        message,
+        class == ErrorClass::CapacityExhausted,
+    )
 }
 
 fn anthropic_error_type_for_class(class: ErrorClass) -> &'static str {
@@ -1531,8 +1533,13 @@ fn anthropic_error_type_for_status(status: StatusCode, fallback: &str) -> &str {
     }
 }
 
-fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &str) -> Response {
-    (
+fn anthropic_error_unrecorded(
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+    is_overload: bool,
+) -> Response {
+    let response = (
         status,
         Json(AnthropicErrorResponse {
             object_type: "error".to_string(),
@@ -1542,7 +1549,8 @@ fn anthropic_error_unrecorded(status: StatusCode, error_type: &str, message: &st
             },
         }),
     )
-        .into_response()
+        .into_response();
+    super::error::with_retry_after(response, is_overload)
 }
 
 /// Returns an Anthropic-compatible JSON `404` error response for an unmatched route.

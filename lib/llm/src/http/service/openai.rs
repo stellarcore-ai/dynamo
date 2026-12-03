@@ -144,7 +144,7 @@ pub(super) fn get_body_limit() -> usize {
         .unwrap_or(45 * 1024 * 1024)
 }
 
-pub type ErrorResponse = (StatusCode, Json<ErrorMessage>);
+pub type ErrorResponse = (StatusCode, ErrorMessage);
 
 /// Preserve an emitted failure when the response body is dropped before EOF.
 struct StreamingLifecycleTerminal {
@@ -248,6 +248,13 @@ pub(crate) struct ErrorMessage {
     details: Option<Box<serde_json::Value>>,
     #[serde(skip)]
     metric_error_type: Option<ErrorType>,
+}
+
+impl IntoResponse for ErrorMessage {
+    fn into_response(self) -> Response {
+        let is_overload = self.is_overload();
+        super::error::with_retry_after(Json(self).into_response(), is_overload)
+    }
 }
 
 impl ErrorMessage {
@@ -450,7 +457,7 @@ fn reject_media(refusal: Option<MediaRefusal>) -> Result<(), ErrorResponse> {
     record_local_failure(ErrorClass::UnsupportedMedia);
     Err((
         status,
-        Json(ErrorMessage {
+        ErrorMessage {
             message,
             error_type: status
                 .canonical_reason()
@@ -459,7 +466,7 @@ fn reject_media(refusal: Option<MediaRefusal>) -> Result<(), ErrorResponse> {
             code: status.as_u16(),
             details: None,
             metric_error_type: Some(ErrorType::UnsupportedModality),
-        }),
+        },
     ))
 }
 
@@ -597,13 +604,13 @@ impl ErrorMessage {
         let error_type = map_error_code_to_error_type(code);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: "Model not found".to_string(),
                 error_type,
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: None,
-            }),
+            },
         )
     }
 
@@ -637,13 +644,13 @@ impl ErrorMessage {
         record_local_failure(ErrorClass::Unavailable);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: "Service is not ready".to_string(),
                 error_type: unavailable_error_type(),
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Unavailable),
-            }),
+            },
         )
     }
 
@@ -658,13 +665,13 @@ impl ErrorMessage {
         record_local_failure(ErrorClass::Unavailable);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message,
                 error_type: unavailable_error_type(),
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Unavailable),
-            }),
+            },
         )
     }
 
@@ -680,13 +687,13 @@ impl ErrorMessage {
         let reason = map_error_code_to_error_type(code);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: reason.clone(),
                 error_type: reason,
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Cancelled),
-            }),
+            },
         )
     }
 
@@ -697,13 +704,13 @@ impl ErrorMessage {
         record_local_failure(ErrorClass::InvalidRequest);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: msg.to_string(),
                 error_type: bad_request_error_type(),
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: None,
-            }),
+            },
         )
     }
 
@@ -721,13 +728,13 @@ impl ErrorMessage {
         record_local_failure(ErrorClass::Internal);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: msg.to_string(),
                 error_type: internal_error_type(),
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Internal),
-            }),
+            },
         )
     }
 
@@ -748,13 +755,13 @@ impl ErrorMessage {
         record_local_failure(ErrorClass::Internal);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: public_msg.to_string(),
                 error_type: internal_error_type(),
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Internal),
-            }),
+            },
         )
     }
 
@@ -792,17 +799,21 @@ impl ErrorMessage {
         let (error_type, metric_error_type) = match err {
             SanitizedError::Unavailable => (unavailable_error_type(), Some(ErrorType::Unavailable)),
             SanitizedError::Internal => (internal_error_type(), Some(ErrorType::Internal)),
+            SanitizedError::Overloaded => (
+                map_error_code_to_error_type(status),
+                Some(ErrorType::Overload),
+            ),
             _ => (map_error_code_to_error_type(status), None),
         };
         (
             status,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: err.to_string(),
                 error_type,
                 code: status.as_u16(),
                 details: None,
                 metric_error_type,
-            }),
+            },
         )
     }
 
@@ -820,7 +831,7 @@ impl ErrorMessage {
             format!("backend asserted status {}: {details}", asserted.as_u16()),
             record_failure,
         );
-        body.0.details = Some(Box::new(
+        body.details = Some(Box::new(
             serde_json::json!({ "backend_status": asserted.as_u16() }),
         ));
         (status, body)
@@ -836,13 +847,13 @@ impl ErrorMessage {
         let error_type = map_error_code_to_error_type(code);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: msg.to_string(),
                 error_type,
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: None,
-            }),
+            },
         )
     }
 
@@ -858,13 +869,13 @@ impl ErrorMessage {
         let error_type = bad_request_error_type();
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: msg.to_string(),
                 error_type,
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::NotImplemented),
-            }),
+            },
         )
     }
 
@@ -874,13 +885,13 @@ impl ErrorMessage {
         let error_type = map_error_code_to_error_type(code);
         (
             code,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: msg.to_string(),
                 error_type,
                 code: code.as_u16(),
                 details: None,
                 metric_error_type: None,
-            }),
+            },
         )
     }
 
@@ -926,7 +937,7 @@ impl ErrorMessage {
 
         Some((
             status,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: error.public_message().unwrap_or(public_message).to_string(),
                 error_type: semantic_error_type(error.class(), status),
                 code: status.as_u16(),
@@ -941,7 +952,7 @@ impl ErrorMessage {
                     .and_then(|details| serde_json::to_value(details).ok())
                     .map(Box::new),
                 metric_error_type: Some(metric_error_type_for_class(error.class())),
-            }),
+            },
         ))
     }
 
@@ -955,13 +966,13 @@ impl ErrorMessage {
             record_local_failure(ErrorClass::CapacityExhausted);
             return (
                 code,
-                Json(ErrorMessage {
+                ErrorMessage {
                     message: rejection.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: serde_json::to_value(rejection).ok().map(Box::new),
-                    metric_error_type: None,
-                }),
+                    metric_error_type: Some(ErrorType::Overload),
+                },
             );
         }
 
@@ -970,13 +981,13 @@ impl ErrorMessage {
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
-                Json(ErrorMessage {
+                ErrorMessage {
                     message: super::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: None,
                     metric_error_type: Some(ErrorType::Cancelled),
-                }),
+                },
             );
         }
 
@@ -1050,13 +1061,13 @@ impl ErrorMessage {
             }
             BackendStatusAction::ForwardClientError => (
                 status,
-                Json(ErrorMessage {
+                ErrorMessage {
                     message: err.message,
                     error_type: map_error_code_to_error_type(status),
                     code: status.as_u16(),
                     details: None,
                     metric_error_type: None,
-                }),
+                },
             ),
         }
     }
@@ -1139,13 +1150,13 @@ pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> 
         record_local_failure(ErrorClass::InvalidRequest);
         (
             StatusCode::BAD_REQUEST,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: error_message,
                 error_type: bad_request_error_type(),
                 code: StatusCode::BAD_REQUEST.as_u16(),
                 details: None,
                 metric_error_type: None,
-            }),
+            },
         )
             .into_response()
     } else {
@@ -3387,7 +3398,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
         tracing::error!(
             request_id,
             status = %error_response.0,
-            error = ?error_response.1.0,
+            error = ?error_response.1,
             "Backend error detected"
         );
     }
@@ -3482,13 +3493,13 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                 .to_string();
             (
                 status,
-                Json(ErrorMessage {
+                ErrorMessage {
                     message,
                     error_type: map_error_code_to_error_type(status),
                     code: status.as_u16(),
                     details: None,
                     metric_error_type: None,
-                }),
+                },
             )
         }
     };
@@ -4955,13 +4966,13 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
     record_local_failure(ErrorClass::NotFound);
     (
         code,
-        Json(ErrorMessage {
+        ErrorMessage {
             message: format!("Route not found: {} {}", method, uri.path()),
             error_type: map_error_code_to_error_type(code),
             code: code.as_u16(),
             details: None,
             metric_error_type: None,
-        }),
+        },
     )
 }
 
@@ -7156,7 +7167,7 @@ mod tests {
     fn test_reject_media_refuses_history_image_with_configured_status() {
         let state = media_rejection_state(true, 429);
 
-        let (status, Json(body)) =
+        let (status, body) =
             reject_media_if_configured(&state, &chat_request_with_history_image()).unwrap_err();
 
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -7166,7 +7177,7 @@ mod tests {
             "Model does not accept image input; received unsupported content type 'image_url'."
         );
         assert_eq!(
-            extract_error_type_from_response(&(status, Json(body))),
+            extract_error_type_from_response(&(status, body)),
             ErrorType::UnsupportedModality
         );
     }
@@ -7178,7 +7189,7 @@ mod tests {
             crate::frontend_config::DEFAULT_REJECT_MEDIA_STATUS_CODE,
         );
 
-        let (status, Json(body)) =
+        let (status, body) =
             reject_media_if_configured(&state, &chat_request_with_history_image()).unwrap_err();
 
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -7390,7 +7401,7 @@ mod tests {
                 "asserted status must be tunnelled for {code}"
             );
             // `details` carries a number, never the backend's prose.
-            let serialized = serde_json::to_string(&response.1.0).unwrap();
+            let serialized = serde_json::to_string(&response.1).unwrap();
             assert!(
                 !serialized.contains("/srv/pool.py"),
                 "serialized body must not include the backend-supplied path for {code}"
@@ -7807,13 +7818,13 @@ mod tests {
     fn terminal_outcome_uses_semantic_error_type() {
         let mut response = (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorMessage {
+            ErrorMessage {
                 message: "request rejected because the service is overloaded".to_string(),
                 error_type: "service_unavailable".to_string(),
                 code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 details: None,
                 metric_error_type: Some(ErrorType::Overload),
-            }),
+            },
         );
 
         for status in [503, 504, 529] {
@@ -8149,7 +8160,24 @@ mod tests {
     }
 
     #[test]
-    fn queue_rejection_maps_to_structured_http_529() {
+    fn retry_after_distinguishes_sanitized_overload_from_unavailability() {
+        for (reason, retry) in [
+            (SanitizedError::Overloaded, true),
+            (SanitizedError::Unavailable, false),
+        ] {
+            let response = ErrorMessage::sanitized_with_details_recording(reason, "test", false)
+                .into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                retry
+            );
+        }
+    }
+
+    #[test]
+    fn queue_rejection_preserves_details_and_retry_after() {
         use dynamo_kv_router::scheduling::{QueueLimitKind, QueueRejection};
 
         let rejection = QueueRejection {
@@ -8161,8 +8189,8 @@ mod tests {
         let response =
             ErrorMessage::from_anyhow(anyhow::Error::new(rejection), BACKUP_ERROR_MESSAGE);
 
-        assert_eq!(response.0.as_u16(), 529);
-        assert_eq!(response.1.code, 529);
+        assert_eq!(response.0, overload_status_code());
+        assert_eq!(response.1.code, overload_status_code().as_u16());
         assert_eq!(response.1.error_type, "Overloaded");
         assert_eq!(
             response.1.details.as_deref(),
@@ -8172,6 +8200,12 @@ mod tests {
                 "current": 2048,
                 "limit": 1024,
             }))
+        );
+        assert!(
+            response
+                .into_response()
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
         );
     }
 
@@ -8222,7 +8256,7 @@ mod tests {
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
         assert_eq!(response.1.message, DIAGNOSTIC);
         assert!(response.1.details.is_none());
-        let body = serde_json::to_string(&response.1.0).expect("error response serializes");
+        let body = serde_json::to_string(&response.1).expect("error response serializes");
         assert!(body.contains(DIAGNOSTIC));
     }
 
@@ -8237,7 +8271,7 @@ mod tests {
 
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
         assert_eq!(response.1.message, "request.messages must not be empty");
-        let body = serde_json::to_string(&response.1.0).expect("error response serializes");
+        let body = serde_json::to_string(&response.1).expect("error response serializes");
         assert!(!body.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
         assert!(!body.contains("/srv/frontend.rs"));
     }
@@ -8384,7 +8418,7 @@ mod tests {
                 Some(expected_metric),
                 "{class}"
             );
-            let body = serde_json::to_string(&response.1.0).unwrap();
+            let body = serde_json::to_string(&response.1).unwrap();
             assert!(!body.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
         }
     }

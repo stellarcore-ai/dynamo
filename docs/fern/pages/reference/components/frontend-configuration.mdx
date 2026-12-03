@@ -110,6 +110,14 @@ The Rust HTTP server also reads these environment variables, which are not expos
   first use.
 </ParamField>
 
+<ParamField path="DYN_HTTP_RETRY_AFTER_SECS" type="integer" default="1">
+  Delay in seconds advertised in the HTTP `Retry-After` header for rate limits (429) and capacity
+  rejections, including when the overload status is 503 or 529. An ordinary model-readiness 503
+  does not advertise this delay. Set a positive integer on the Frontend. Zero, missing, invalid, or
+  out-of-range values use 1 second. The value is cached on first use. Errors after streaming
+  headers have been sent cannot add an HTTP header.
+</ParamField>
+
 <ParamField path="DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS" type="integer" default="0">
   Interval in milliseconds between SSE comment frames while a streaming response has no data.
   Unset, `0`, invalid, or unrepresentable values disable keep-alive comments.

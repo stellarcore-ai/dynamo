@@ -3870,6 +3870,14 @@ async fn test_images_worker_internal_error_maps_to_sanitized_500() {
     let _ = task.await;
 }
 
+fn configured_overload_status() -> u16 {
+    std::env::var("DYN_HTTP_OVERLOAD_STATUS_CODE")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|n| (200..=999).contains(n))
+        .unwrap_or(529)
+}
+
 #[tokio::test]
 async fn chat_backend_failure_before_output_is_never_an_empty_success() {
     use http_harness::{HarnessService, MODEL};
@@ -3882,11 +3890,7 @@ async fn chat_backend_failure_before_output_is_never_an_empty_success() {
         }))
         .unwrap(),
     );
-    let overload = std::env::var("DYN_HTTP_OVERLOAD_STATUS_CODE")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|n| (200..=999).contains(n))
-        .unwrap_or(529);
+    let overload = configured_overload_status();
     for (error, code) in [
         (None, 502),
         (Some(DynamoErrorType::DeadlineExceeded), 504),
@@ -3929,6 +3933,7 @@ async fn chat_backend_failure_before_output_is_never_an_empty_success() {
                     .unwrap();
                 if streaming && check == BackendErrorCheck::Skip {
                     assert_eq!(response.status(), StatusCode::OK);
+                    assert!(!response.headers().contains_key("retry-after"));
                     let body = response.text().await.unwrap();
                     let mut frames = body.lines().filter_map(|s| s.strip_prefix("data: ")).rev();
                     assert_eq!(frames.next(), Some("[DONE]"), "{body}");
@@ -3945,6 +3950,53 @@ async fn chat_backend_failure_before_output_is_never_an_empty_success() {
                 server.shutdown().await;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn retry_after_is_sent_for_rate_limits_and_capacity_but_not_an_outage() {
+    use http_harness::{HarnessService, MODEL};
+    let expected = std::env::var("DYN_HTTP_RETRY_AFTER_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<std::num::NonZeroU64>().ok())
+        .map_or(1, |n| n.get())
+        .to_string();
+    for (class, status, retry) in [
+        (
+            DynamoErrorType::CapacityExhausted,
+            configured_overload_status(),
+            true,
+        ),
+        (DynamoErrorType::RateLimited, 429, true),
+        (DynamoErrorType::Unavailable, 503, false),
+        (DynamoErrorType::DeadlineExceeded, 504, false),
+    ] {
+        let server = HarnessService::start_with_backend_error(
+            vec![],
+            DynamoError::builder().class(class).build(),
+        )
+        .await;
+        let response = server
+            .client
+            .post(format!("{}/v1/chat/completions", server.base_url))
+            .json(
+                &serde_json::json!({"model": MODEL, "messages": [{"role":"user", "content":"hi"}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{class}");
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .map(|value| value.to_str().unwrap());
+        assert_eq!(
+            delay,
+            retry.then_some(expected.as_str()),
+            "{class}: {}",
+            response.status()
+        );
+        server.shutdown().await;
     }
 }
 

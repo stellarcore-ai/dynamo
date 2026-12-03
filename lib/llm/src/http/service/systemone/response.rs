@@ -39,11 +39,7 @@ pub(super) fn capacity_error(
         message,
     ));
     response.extensions_mut().insert(DecisionCapacityRejection);
-    response.headers_mut().insert(
-        axum::http::header::RETRY_AFTER,
-        HeaderValue::from_static("1"),
-    );
-    response
+    super::super::error::with_retry_after(response, true)
 }
 
 pub(in crate::http::service) fn attach_request_ids(response: &mut Response, request_id: &str) {

@@ -111,7 +111,7 @@ fn stream_error(
 fn adapt_openai_error(format: &SharedFormat, response: super::openai::ErrorResponse) -> Response {
     let error = ClientError {
         status: response.0,
-        message: response.1.0.message().to_string(),
+        message: response.1.message().to_string(),
         response: Some(Box::new(response.into_response())),
     };
     client_error(format, format.frontend_error(error))
@@ -506,7 +506,8 @@ impl Dispatch {
                 if request_context.is_killed() || status == CANCELLED {
                     return cancelled(&mut inflight_guard);
                 }
-                if error_type == ErrorType::Overload {
+                let is_overload = error_type == ErrorType::Overload;
+                if is_overload {
                     // Pre-stream rejections count as unavailable, with a rejection metric.
                     error_type = ErrorType::Unavailable;
                     state
@@ -519,7 +520,8 @@ impl Dispatch {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
                 }
                 inflight_guard.mark_error(error_type);
-                return error_response(&format, status, &message);
+                let response = error_response(&format, status, &message);
+                return super::error::with_retry_after(response, is_overload);
             }
         };
 
@@ -559,8 +561,10 @@ impl Dispatch {
                     if error_type == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
+                    let is_overload = error_type == ErrorType::Overload;
                     inflight_guard.mark_error(error_type);
-                    error_response(&format, status, &message)
+                    let response = error_response(&format, status, &message);
+                    super::error::with_retry_after(response, is_overload)
                 }
                 _ => cancelled(&mut inflight_guard),
             };

@@ -56,8 +56,8 @@ use crate::frontend_config::{
     MediaRejectionConfig, MetricsConfig,
 };
 
-/// Middleware that echoes `x-request-id` from request to response headers.
-async fn echo_request_id_header(
+/// Apply common frontend response headers, including to extension routes.
+async fn set_response_headers(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -66,7 +66,7 @@ async fn echo_request_id_header(
     if let Some(value) = x_request_id {
         response.headers_mut().insert("x-request-id", value);
     }
-    response
+    super::error::with_retry_after(response, false)
 }
 
 /// State used to select the error format for unmatched routes.
@@ -144,7 +144,7 @@ impl InferenceReadinessState {
             dialect,
             unavailable.0.as_u16(),
             "server_error",
-            unavailable.1.0.message(),
+            unavailable.1.message(),
         );
         let mut response = (unavailable.0, axum::Json(error.response_body())).into_response();
         let request_id = super::openai::get_or_create_request_id(request.headers());
@@ -1851,7 +1851,7 @@ impl HttpServiceConfigBuilder {
         let router = router.fallback_service(unmatched_router);
 
         // Echo x-request-id from request to response headers for client correlation
-        let router = router.layer(axum::middleware::from_fn(echo_request_id_header));
+        let router = router.layer(axum::middleware::from_fn(set_response_headers));
 
         let enable_rl_router = config.enable_rl || env_is_truthy("DYN_ENABLE_RL");
         let rl_router = if enable_rl_router {

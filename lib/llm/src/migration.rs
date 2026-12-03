@@ -981,7 +981,6 @@ mod tests {
 
         for &(error_type, reason) in &[
             (ErrorType::Cancelled, "request.cancelled"),
-            (ErrorType::DeadlineExceeded, "request.deadline_exceeded"),
             (
                 ErrorType::Backend(BackendError::Cancelled),
                 "backend.cancelled",
@@ -1042,6 +1041,21 @@ mod tests {
             .and_then(|source| source.downcast_ref::<DynamoError>())
             .expect("worker-scoped cause must remain attached");
         assert_eq!(source.reason().as_str(), "capacity.worker_overloaded");
+    }
+
+    #[test]
+    fn pre_stream_engine_deadline_retains_its_identity_and_does_not_migrate() {
+        use dynamo_runtime::pipeline::network::StreamPrologueError;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+
+        let deadline = DynamoError::builder()
+            .class(ErrorType::DeadlineExceeded)
+            .build();
+        let received = serde_json::from_slice(&serde_json::to_vec(&deadline).unwrap()).unwrap();
+        let error =
+            pre_stream_failure_error(StreamPrologueError::new("request timed out", received));
+        assert_eq!(error.reason().as_str(), "request.deadline_exceeded");
+        assert!(!is_migratable(&error));
     }
 
     #[test]

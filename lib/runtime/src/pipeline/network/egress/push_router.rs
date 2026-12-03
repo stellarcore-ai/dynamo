@@ -45,23 +45,32 @@ use tracing::Instrument;
 /// legacy type, identifies a worker-scoped overload.
 const WORKER_OVERLOADED_REASON: &str = "capacity.worker_overloaded";
 
-/// A worker's overload refusal, wherever it appears in an error chain.
-///
-/// A worker refusing a request it has no capacity for is backpressure from a
-/// healthy worker. The refusal reaches the router as the cause of a pre-stream
-/// `CannotConnect`, so only a walk of the whole chain finds it.
-fn worker_overload<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a DynamoError> {
+fn find_worker_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+    matches: impl Fn(&DynamoError) -> bool,
+) -> Option<&'a DynamoError> {
     let mut current = Some(err);
     while let Some(error) = current {
         if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.class() == ErrorType::CapacityExhausted
-            && error.reason().as_str() == WORKER_OVERLOADED_REASON
+            && matches(error)
         {
             return Some(error);
         }
         current = error.source();
     }
     None
+}
+
+/// A worker's overload refusal, wherever it appears in an error chain.
+///
+/// A worker refusing a request it has no capacity for is backpressure from a
+/// healthy worker. The refusal reaches the router as the cause of a pre-stream
+/// `CannotConnect`, so only a walk of the whole chain finds it.
+fn worker_overload<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a DynamoError> {
+    find_worker_error(err, |error| {
+        error.class() == ErrorType::CapacityExhausted
+            && error.reason().as_str() == WORKER_OVERLOADED_REASON
+    })
 }
 
 /// Whether a worker's overload appears anywhere in an error chain: see
@@ -91,7 +100,10 @@ fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     ];
     // Pre-stream request rejections can carry an outer CannotConnect wrapper.
     // A `Conflict` is a worker refusing a request id it is still serving.
-    !is_worker_overloaded(err)
+    // A delivered request deadline has the legacy wire type ResponseTimeout,
+    // just like a router-detected worker stall. Only the latter is a worker fault.
+    find_worker_error(err, DynamoError::is_request_deadline).is_none()
+        && !is_worker_overloaded(err)
         && match_error_chain(
             err,
             INHIBITED,
@@ -2538,6 +2550,55 @@ mod tests {
                     .expect("the prologue keeps the typed refusal"),
             ),
         )
+    }
+
+    #[tokio::test]
+    async fn engine_deadline_keeps_the_only_worker_available_for_the_next_request() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("engine_deadline")
+            .unwrap()
+            .component("worker")
+            .unwrap()
+            .endpoint("generate");
+        let client =
+            Client::with_reconcile_interval(endpoint.clone(), std::time::Duration::from_secs(3600))
+                .await
+                .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let id = client.wait_for_instances().await.unwrap()[0].id();
+        assert!(poll_until(|| client.instance_ids_avail().contains(&id)).await);
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+        for (class, remains_available) in [
+            (ErrorType::DeadlineExceeded, true),
+            (ErrorType::ResponseTimeout, false),
+        ] {
+            let item = TestResponse {
+                error: Some(DynamoError::builder().class(class).build()),
+            };
+            let delivered: TestResponse =
+                serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
+            let stream = ResponseStream::new(
+                Box::pin(tokio_stream::iter([delivered])),
+                Arc::new(Controller::default()),
+            );
+            let mut stream = router
+                .wrap_with_fault_detection(Ok(stream), id, tracing::Span::none())
+                .unwrap();
+            assert!(stream.next().await.unwrap().err().is_some());
+            assert_eq!(
+                router.select_next_worker(),
+                remains_available.then_some(id),
+                "{class}"
+            );
+        }
+        rt.shutdown();
     }
 
     /// The overload is found through the `CannotConnect` that wraps it — by

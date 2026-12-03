@@ -3,7 +3,8 @@
 
 use std::sync::LazyLock;
 
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header::RETRY_AFTER};
+use axum::response::Response;
 use dynamo_runtime::config::environment_names::llm as env_llm;
 use dynamo_runtime::error::{DynamoError, ErrorType as DynamoErrorType};
 use thiserror::Error;
@@ -26,6 +27,27 @@ pub(crate) fn overload_status_code() -> StatusCode {
         parse_overload_status_code(value.as_deref())
     });
     *CODE
+}
+
+fn parse_retry_after_secs(value: Option<&str>) -> u64 {
+    value
+        .and_then(|s| s.trim().parse::<std::num::NonZeroU64>().ok())
+        .map_or(1, |secs| secs.get())
+}
+
+/// Advertise the frontend's configured retry delay for an overload or rate limit.
+pub fn with_retry_after(mut response: Response, is_overload: bool) -> Response {
+    static DELAY: LazyLock<HeaderValue> = LazyLock::new(|| {
+        let value = std::env::var(env_llm::DYN_HTTP_RETRY_AFTER_SECS).ok();
+        HeaderValue::from(parse_retry_after_secs(value.as_deref()))
+    });
+    if is_overload || response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .entry(RETRY_AFTER)
+            .or_insert_with(|| DELAY.clone());
+    }
+    response
 }
 
 /// Implementation of the Completion Engines served by the HTTP service should
@@ -313,6 +335,32 @@ impl std::fmt::Display for SanitizedError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_uses_positive_delta_seconds() {
+        for value in [
+            None,
+            Some("0"),
+            Some("-1"),
+            Some("1.5"),
+            Some("later"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(parse_retry_after_secs(value), 1);
+        }
+        assert_eq!(parse_retry_after_secs(Some(" 7 ")), 7);
+    }
+
+    #[test]
+    fn preserves_an_existing_retry_after_header() {
+        use axum::response::IntoResponse;
+        let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("17"));
+        let response = with_retry_after(response, false);
+        assert_eq!(response.headers()[RETRY_AFTER], "17");
+    }
 
     #[test]
     fn parses_configured_overload_status_code() {

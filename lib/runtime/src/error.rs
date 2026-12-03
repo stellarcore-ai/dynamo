@@ -923,6 +923,12 @@ impl DynamoError {
         }
     }
 
+    /// A deadline reported for one request, distinct from worker response inactivity.
+    pub(crate) fn is_request_deadline(&self) -> bool {
+        self.class() == ErrorClass::DeadlineExceeded
+            && self.reason().as_str() == "request.deadline_exceeded"
+    }
+
     /// Returns the optional private diagnostic.
     pub fn diagnostic(&self) -> Option<&Diagnostic> {
         self.diagnostic.as_ref()
