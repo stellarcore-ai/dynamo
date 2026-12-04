@@ -180,7 +180,7 @@ async fn formats_preserve_typed_validation_error_policy_before_and_after_dispatc
                         serde_json::json!({"token_ids":[1],"sampling_params":{}})
                     };
                     let response = respond(state(), format, engine, body, HeaderMap::new()).await;
-                    let expected_status = if streaming && after_dispatch {
+                    let expected_status = if streaming && after_dispatch && is_private {
                         StatusCode::OK
                     } else if is_sglang && is_private {
                         StatusCode::INTERNAL_SERVER_ERROR

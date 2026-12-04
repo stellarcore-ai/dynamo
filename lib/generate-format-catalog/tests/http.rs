@@ -55,14 +55,28 @@ async fn respond(
     format: SharedFormat,
     engine: dynamo_llm::types::openai::generate::GenerateStreamingEngine,
     body: Value,
+    headers: HeaderMap,
+) -> Response {
+    respond_with_tokenizer(state, format, engine, body, headers, None).await
+}
+
+async fn respond_with_tokenizer(
+    state: Arc<service_v2::State>,
+    format: SharedFormat,
+    engine: dynamo_llm::types::openai::generate::GenerateStreamingEngine,
+    body: Value,
     mut headers: HeaderMap,
+    tokenizer: Option<dynamo_llm::tokenizers::Tokenizer>,
 ) -> Response {
     let mut card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
-    let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
+    let mut ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
         .with_generate_engine(engine);
+    if let Some(tokenizer) = tokenizer {
+        ws = ws.with_generate_tokenizer(tokenizer);
+    }
     assert!(state.manager().add_worker_set("test-model", "test", ws));
     let (_, router) = format_generate::router(state, None, format);
     let mut request = Request::post("/generate")
@@ -838,8 +852,7 @@ async fn native_generate_migrates_the_delivered_prefix_on_shutdown() {
             "test-model".into(),
             state.metrics_clone(),
         )));
-        let mut payload =
-            serde_json::json!({"input_ids":[1],"sampling_params":{"max_new_tokens":2}});
+        let mut payload = serde_json::json!({"model":"test-model","input_ids":[1],"sampling_params":{"max_new_tokens":2}});
         let replayable = extra.is_none() && limit > 0;
         if let Some((key, value)) = extra {
             payload["sampling_params"][key] = value;
@@ -857,3 +870,6 @@ async fn native_generate_migrates_the_delivered_prefix_on_shutdown() {
         }
     }
 }
+
+#[path = "http/continuation.rs"]
+mod continuation;

@@ -199,12 +199,13 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
         let priority = request.priority.unwrap_or_default();
         let cache_namespace = request.cache_namespace().map(str::to_owned);
         let stream = request.stream;
+        let model = request.model.clone();
         let (input_ids, body) = request.into_worker_envelope(&request_id);
         let rules = self.rules.clone();
         let prefill_need = rules.prefill_need(&body);
         let codec = self.codec.clone();
         Ok(Opened {
-            model: None,
+            model,
             request_id: request_id.clone(),
             stream,
             input_tokens,
@@ -239,6 +240,7 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                 Ok(Bound {
                     request,
                     exchange: Box::new(Exchange {
+                        decoder: None,
                         assembler: Assembler::with_codec(rules, codec.clone()),
                         codec,
                         request_id,
@@ -356,6 +358,7 @@ fn rebase_native_response(data: &mut Value, prefix: u32) {
 }
 
 struct Exchange<C: ClientCodec> {
+    decoder: Option<dynamo_llm::tokenizers::DecodeStream>,
     codec: Arc<C>,
     assembler: Assembler<C>,
     request_id: String,
@@ -363,6 +366,24 @@ struct Exchange<C: ClientCodec> {
 }
 
 impl<C: ClientCodec> GenerateExchange for Exchange<C> {
+    fn configure_replay(
+        &mut self,
+        request: &PreprocessedRequest,
+        tokenizer: Option<&dynamo_llm::tokenizers::Tokenizer>,
+        replay: &mut dynamo_llm::generate_format::NativeReplay,
+    ) {
+        if let Some(tokenizer) = tokenizer {
+            // The native replay allowlist uses default SGLang detokenization
+            // options. Keep one decoder across all attempts, including any
+            // partially decoded UTF-8 bytes at the end of the old stream.
+            self.decoder = Some(tokenizer.decode_stream(&request.token_ids, true));
+        } else {
+            // An empty text delta can already own part of the next character.
+            // Without model assets only token-only output can be resumed safely.
+            replay.can_checkpoint = |data, _| !data[RESPONSE_KEY]["text"].is_string();
+        }
+    }
+
     fn chunk(
         &mut self,
         output: LLMEngineOutput,
@@ -386,6 +407,49 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
         if prefill {
             self.assembler.set_prefill(response);
             return Ok(());
+        }
+        // A worker can emit opaque text without corresponding IDs. Migration
+        // disables replay for that response; keep the worker's own text.
+        if output.token_ids.is_empty()
+            && response["text"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            && output.finish_reason.is_none()
+        {
+            self.decoder = None;
+        }
+        if let Some(decoder) = &mut self.decoder
+            && response["text"].is_string()
+            && response["output_ids"].is_array()
+        {
+            let mut text = String::new();
+            let mut ids = output.token_ids.as_slice();
+            // SGLang omits the matching terminal ID from text by default,
+            // while output_ids and token usage still include it.
+            let matched = response
+                .pointer("/meta_info/finish_reason/matched")
+                .and_then(Value::as_u64);
+            if let Some((&last, rest)) = ids.split_last()
+                && matched == Some(u64::from(last))
+            {
+                ids = rest;
+            }
+            for &id in ids {
+                if let Some(delta) = decoder
+                    .step(id)
+                    .map_err(|err| DynamoError::msg(err.to_string()))?
+                {
+                    text.push_str(&delta);
+                }
+            }
+            if output.finish_reason.is_some()
+                && let Some(delta) = decoder
+                    .finish()
+                    .map_err(|err| DynamoError::msg(err.to_string()))?
+            {
+                text.push_str(&delta);
+            }
+            response["text"] = Value::String(text);
         }
         // Workers submit a private SGLang request ID; the client sees its own.
         if let Some(meta) = response.get_mut("meta_info").and_then(Value::as_object_mut)

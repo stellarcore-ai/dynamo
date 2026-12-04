@@ -389,7 +389,7 @@ async fn handler(
     };
     let Bound {
         mut request,
-        exchange,
+        mut exchange,
     } = match bind(&worker) {
         Ok(bound) => bound,
         Err(error) => return reject(client_error(format, error)),
@@ -397,7 +397,10 @@ async fn handler(
     use crate::generate_format::ReplayPolicy;
     request.replay_policy = format
         .replay(&request)
-        .map_or(ReplayPolicy::Disabled, ReplayPolicy::Native);
+        .map_or(ReplayPolicy::Disabled, |mut replay| {
+            exchange.configure_replay(&request, selection.tokenizer.as_ref(), &mut replay);
+            ReplayPolicy::Native(replay)
+        });
     request.tracker = Some(tracker.clone());
     let context: Context<PreprocessedRequest> =
         match preprocessed_context_from_headers(request, request_id.clone(), &headers) {
@@ -598,7 +601,46 @@ impl Dispatch {
                 _ => cancelled(&mut inflight_guard),
             };
         }
-        let stream = events(stream, exchange);
+        // Native workers can validate PD input length after opening the backend
+        // stream. Ignore internal handoff annotations until the first client event.
+        let mut stream = Box::pin(events(stream, exchange));
+        let first = async {
+            match super::disconnect::backend_stream_timeout() {
+                Some(limit) => tokio::time::timeout(limit, stream.next()).await,
+                None => Ok(stream.next().await),
+            }
+        };
+        let first = tokio::select! {
+            biased;
+            result = run_until_killed(request_context.as_ref(), first) => result,
+            _ = engine_context.killed() => None,
+        };
+        let first = match first {
+            None => return cancelled(&mut inflight_guard),
+            Some(Err(_)) => {
+                engine_context.kill();
+                inflight_guard.mark_error(ErrorType::ResponseTimeout);
+                return error_response(
+                    &format,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "backend response timed out",
+                );
+            }
+            Some(Ok(first)) => first,
+        };
+        if let Some(Err(error)) = &first {
+            let failure = format.worker_error(
+                error,
+                ErrorPhase::Stream {
+                    cancelled: request_context.is_killed() || engine_context.is_killed(),
+                },
+            );
+            if failure.kind == ErrorType::Validation {
+                inflight_guard.mark_error(ErrorType::Validation);
+                return worker_error_response(&format, &failure);
+            }
+        }
+        let stream = futures::stream::iter(first).chain(stream);
         let stream = monitor_for_disconnects_with_error(
             stream,
             engine_context,

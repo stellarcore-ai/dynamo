@@ -115,7 +115,18 @@ Migration preserves partial generations rather than restarting them, so individu
 The native token-input `/generate` endpoint honors the frontend migration limit and sequence-length
 limit for requests with an explicit `max_new_tokens` and stateless sampling options. The replacement
 worker receives the prompt plus the tokens already delivered and the remaining output budget.
-The client keeps its original request ID and token counts. Sessions, guided or seeded sampling,
+The optional `model` field selects the deployment before dispatch. The client keeps its original request ID and token counts.
+For eligible SGLang requests, the frontend uses the selected worker set's tokenizer to decode
+native text across attempts. Pending bytes of a partially generated character survive worker
+replacement. Without tokenizer assets, token-only output remains resumable. A worker that
+already sent a text field needs frontend tokenizer assets for a midstream retry, even if the
+first text delta was empty.
+
+Streaming responses wait for the first client-visible event before sending headers. An engine
+input-validation failure before that event returns HTTP 400 with the native error body.
+Validation failures after output has started are sent as stream errors.
+
+Sessions, guided or seeded sampling,
 log-probability captures and unknown native extensions cannot continue from token IDs alone.
 If the worker shuts down and the request cannot migrate, unary requests receive HTTP 503.
 An open event stream carries the 503 in its error event.

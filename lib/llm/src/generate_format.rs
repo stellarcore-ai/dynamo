@@ -150,6 +150,15 @@ pub struct Bound {
 
 /// One client request. Output callbacks run in stream order, never concurrently.
 pub trait GenerateExchange: Send {
+    /// Bind frontend-local state that must survive worker replacement.
+    fn configure_replay(
+        &mut self,
+        _request: &PreprocessedRequest,
+        _tokenizer: Option<&crate::tokenizers::Tokenizer>,
+        _replay: &mut NativeReplay,
+    ) {
+    }
+
     /// One item of the worker stream; `prefill` marks prefill's final output
     /// in P/D. Streaming passes each client chunk to `emit`, which serializes
     /// it before returning; unary buffers.

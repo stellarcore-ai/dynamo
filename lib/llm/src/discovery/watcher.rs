@@ -561,8 +561,7 @@ impl ModelWatcher {
             // once and only when a local pipeline actually needs it.  Models
             // without tokenizer.json (e.g. Qwen3-Omni) set tokenizer = None;
             // they rely on a Python chat_engine_factory for tokenization.
-            // When a chat_engine_factory handles chat and no completions are
-            // needed, skip tokenizer loading entirely — even if the file exists.
+            // Native text continuation shares those assets when migration is enabled.
             let needs_local_chat_pipeline =
                 card.model_type.supports_chat() && self.chat_engine_factory.is_none();
             let needs_local_completions_pipeline = card.model_type.supports_completions();
@@ -570,16 +569,24 @@ impl ModelWatcher {
                 self.systemone_enabled && card.is_systemone_serial_eligible();
             let needs_local_tokenizer =
                 needs_local_chat_pipeline || needs_local_completions_pipeline;
+            let needs_generate_pipeline =
+                supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
+            let needs_native_decoder = self.migration_limit > 0
+                && needs_generate_pipeline
+                && card.runtime_config.supports_runtime_capability(
+                    crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY,
+                );
             let tokenizer = if needs_local_tokenizer && card.has_tokenizer() {
                 Some(card.tokenizer().context("tokenizer")?)
-            } else if needs_systemone_preprocessor && card.has_tokenizer() {
-                match card.tokenizer().context("System One tokenizer") {
+            } else if (needs_systemone_preprocessor || needs_native_decoder) && card.has_tokenizer()
+            {
+                match card.tokenizer().context("optional frontend tokenizer") {
                     Ok(tokenizer) => Some(tokenizer),
                     Err(cause) => {
                         tracing::warn!(
                             model_name = card.name(),
                             error = %format!("{cause:#}"),
-                            "System One tokenizer is unavailable; keeping other model surfaces active"
+                            "Optional frontend tokenizer is unavailable; keeping token-native serving active"
                         );
                         None
                     }
@@ -588,12 +595,12 @@ impl ModelWatcher {
                 None
             };
 
+            if needs_native_decoder && let Some(tk) = &tokenizer {
+                worker_set = worker_set.with_generate_tokenizer(tk.clone());
+            }
             // Routing is required whenever any pipeline (factory chat or local) will exist.
-            // tokenizer.is_some() implies a local chat or completions pipeline will be built.
             let needs_factory_chat_pipeline =
                 card.model_type.supports_chat() && self.chat_engine_factory.is_some();
-            let needs_generate_pipeline =
-                supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 

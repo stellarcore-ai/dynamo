@@ -138,7 +138,7 @@ struct MigrationStateInner {
     excluded_worker_ids: Vec<WorkerId>,
     last_error: Option<DynamoError>,
     request_lifecycle: Option<Box<RequestLifecycle>>,
-    prefill_release: Option<RequestAttemptRelease>,
+    attempt_bookings: Vec<RequestAttemptRelease>,
 }
 
 impl MigrationState {
@@ -225,24 +225,30 @@ impl MigrationState {
         lifecycle.abort(error.map(owned_abort_error));
     }
 
-    /// Park the latest attempt's remote prefill booking. Its prefill can
-    /// outlive a failed decode to serve an in-flight KV transfer, so only a
-    /// committed retry, which re-books the same request ID, releases it early.
-    pub(crate) fn store_prefill_release(&self, release: RequestAttemptRelease) {
+    /// A PD attempt may own both prefill and decode bookings when either leg
+    /// fails. Only a committed retry may free a still-running leg early.
+    pub(crate) fn store_attempt_booking(&self, release: RequestAttemptRelease) {
         self.inner
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefill_release = Some(release);
+            .attempt_bookings
+            .push(release);
     }
 
-    pub(crate) fn take_prefill_release(&self) -> Option<RequestAttemptRelease> {
-        self.inner
-            .get()?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefill_release
-            .take()
+    pub(crate) async fn release_attempt_bookings(&self) {
+        let Some(inner) = self.inner.get() else {
+            return;
+        };
+        let bookings = std::mem::take(
+            &mut inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attempt_bookings,
+        );
+        for booking in bookings {
+            booking.release().await;
+        }
     }
 }
 

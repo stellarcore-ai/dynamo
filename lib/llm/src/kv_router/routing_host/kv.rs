@@ -384,6 +384,11 @@ impl RoutingHost {
         cleanup: KvRequestCleanup,
         budget: &CleanupBudget,
     ) -> Result<RequestGuard, Error> {
+        if let Some(state) = &request.migration_state
+            && let Some(release) = cleanup.attempt_release()
+        {
+            state.store_attempt_booking(release);
+        }
         let context_id = request.context().id().to_string();
         let staged_kv = StagedKv::for_request(request.content());
         let request_context = request.context().clone();
@@ -664,12 +669,7 @@ impl RoutingHost {
                 return Err(error);
             }
         };
-        let booking = plan.attempt_release();
         let stream = self.dispatch_kv_plan(request, plan).await?;
-        Ok(PrefillDispatch {
-            metadata,
-            stream,
-            booking,
-        })
+        Ok(PrefillDispatch { metadata, stream })
     }
 }

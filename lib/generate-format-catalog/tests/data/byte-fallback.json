@@ -1,0 +1,36 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": null,
+  "post_processor": null,
+  "decoder": {
+    "type": "Sequence",
+    "decoders": [
+      {
+        "type": "ByteFallback"
+      },
+      {
+        "type": "Fuse"
+      }
+    ]
+  },
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "prompt": 0,
+      "<0xF0>": 1,
+      "<0x9F>": 2,
+      "<0x98>": 3,
+      "<0x80>": 4,
+      "<0xA0>": 5,
+      "<0xE3>": 6,
+      "<0x82>": 7,
+      "!": 8
+    },
+    "merges": [],
+    "byte_fallback": true
+  }
+}

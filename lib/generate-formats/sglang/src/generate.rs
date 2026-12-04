@@ -28,6 +28,7 @@ where
 pub struct SglangGenerateRequest {
     #[serde(default)]
     pub rid: Option<String>,
+    pub model: Option<String>,
     pub input_ids: Vec<u32>,
     #[serde(default)]
     pub sampling_params: Option<Map<String, Value>>,

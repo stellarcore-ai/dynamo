@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Router Host Layer
 
 This module is the router's host layer. It embeds the selection core from `lib/kv-router`
@@ -148,7 +153,7 @@ errors, which return to the client.
 | Tokens, multimodal block info | `PreprocessedRequest::block_mm_routing_info` |
 | Pins, DP ranks, priority, LoRA, cache namespace, constraints, allowed workers | `PreprocessedRequest::routing` (`RoutingHints`), from `nvext` and `x-dynamo-*` headers |
 | Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
-| Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
+| Excluded workers, parked classifier lifecycle, attempt booking release handles | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
 
@@ -182,7 +187,9 @@ releasing it.
 3. **Track.** At dispatch, `RequestGuard` takes ownership. The first output tokens mark prefill
    complete on the booking, and output progress keeps the lease alive.
 4. **Release.** Stream end, error, or drop releases the lease, which enqueues the scheduler
-   release. `finish()` waits for the scheduler to acknowledge it.
+   release. `finish()` waits for the scheduler to acknowledge it. Before migration dispatches
+   a replacement, it awaits release of every booking from the old attempt, including a decode
+   booking still held by the response stream when background prefill fails.
 5. **Expire.** The reaper scans once per active-request expiry interval with a second-chance
    clock: one scan marks an idle lease quiet and the next reclaims it. A lease is reclaimed one
    to two intervals after its last progress.

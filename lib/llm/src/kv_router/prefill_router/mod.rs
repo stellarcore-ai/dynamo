@@ -622,7 +622,6 @@ impl
             let PrefillDispatch {
                 metadata: prepared,
                 stream: prefill_stream,
-                booking,
             } = router
                 .select_and_dispatch_prefill(prefill_context, |request, target| {
                     let prepared = self.prepare_prefill_dispatch(request, target, endpoint_id)?;
@@ -653,9 +652,6 @@ impl
                     Ok(prepared)
                 })
                 .await?;
-            if let (Some(state), Some(booking)) = (req.migration_state.as_ref(), booking) {
-                state.store_prefill_release(booking);
-            }
             let topology_constraints = prepared.topology_constraints;
             let outcome = if let Some(bootstrap_info) = prepared.bootstrap_info {
                 prefill_completion =

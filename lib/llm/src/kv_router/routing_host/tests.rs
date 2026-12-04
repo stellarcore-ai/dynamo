@@ -3775,6 +3775,46 @@ async fn stream_migration_retry_continues_one_classifier_lifecycle() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn prefill_failure_releases_live_decode_booking_before_retry() {
+    let (host, runtime) = Box::pin(router(None)).await;
+    let mut content = request();
+    let state = crate::protocols::common::preprocessor::MigrationState::default();
+    content.migration_state = Some(state.clone());
+    let context = Context::new(content);
+    let budget = CleanupBudget::default();
+    let phase = RequestPhase::Decode;
+    let (mut first, _) = host
+        .select_with_affinity(&context, phase, false, &budget)
+        .await
+        .unwrap();
+    let mut old_stream = track_selection(&host, &context, &mut first, phase, &budget)
+        .await
+        .unwrap();
+    old_stream.on_dispatched();
+    // A background prefill error can reach Migration while decode is still open.
+    state.release_attempt_bookings().await;
+    let (mut replacement, _) = host
+        .select_with_affinity(&context, phase, false, &budget)
+        .await
+        .expect("retry must rebook the logical request ID");
+    let mut new_stream = track_selection(&host, &context, &mut replacement, phase, &budget)
+        .await
+        .unwrap();
+    old_stream.complete().await;
+    assert_eq!(
+        potential_loads(&host)
+            .await
+            .iter()
+            .map(|load| load.active_requests)
+            .sum::<usize>(),
+        1
+    );
+    new_stream.complete().await;
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn prefill_retry_preserves_parked_decode_classifier_lifecycle() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (observations_tx, mut observations_rx) = mpsc::unbounded_channel();

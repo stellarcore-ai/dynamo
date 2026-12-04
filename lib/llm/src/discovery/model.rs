@@ -88,6 +88,7 @@ pub struct ModelReadiness {
 /// A generate engine and the routing metadata advertised by the same WorkerSet.
 #[derive(Clone)]
 pub(crate) struct GenerateEngineSelection {
+    pub(crate) tokenizer: Option<crate::tokenizers::Tokenizer>,
     pub(crate) engine: GenerateStreamingEngine,
     pub(crate) kv_cache_block_size: u32,
     pub(crate) lora_name: Option<String>,
@@ -790,6 +791,7 @@ impl Model {
                 .then(|| ws.generate_engine.clone())
                 .flatten()
                 .map(|engine| GenerateEngineSelection {
+                    tokenizer: ws.generate_tokenizer.clone(),
                     engine,
                     kv_cache_block_size: ws.card().kv_cache_block_size,
                     lora_name: ws.card().lora.as_ref().map(|lora| lora.name.clone()),

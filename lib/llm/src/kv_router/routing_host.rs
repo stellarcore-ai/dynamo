@@ -30,10 +30,7 @@ use futures::stream::{self, StreamExt};
 use tracing::Instrument;
 
 use crate::{
-    kv_router::{
-        KvRouter, metrics::RouterRequestMetrics, request_lease::RequestAttemptRelease,
-        to_worker_selection_session_context,
-    },
+    kv_router::{KvRouter, metrics::RouterRequestMetrics, to_worker_selection_session_context},
     lora::{LoadEstimator, LoraFilter},
     preprocessor::PreprocessedRequest,
     protocols::common::{
@@ -74,9 +71,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct PrefillDispatch<M> {
     pub(crate) metadata: M,
     pub(crate) stream: ManyOut<Annotated<LLMEngineOutput>>,
-    /// Early release for the prefill's scheduler booking, held by `stream`
-    /// until prefill finishes. `None` when the routing policy books nothing.
-    pub(crate) booking: Option<RequestAttemptRelease>,
 }
 
 pub(crate) fn is_cancelled(error: &Error) -> bool {
@@ -378,12 +372,6 @@ impl RoutePlan {
 
     pub(crate) fn worker(&self) -> WorkerWithDpRank {
         self.selection.worker
-    }
-
-    /// Early release for the booking, taken before dispatch so a migration
-    /// retry can free it while the prefill stream still runs.
-    pub(crate) fn attempt_release(&self) -> Option<RequestAttemptRelease> {
-        self.cleanup.attempt_release()
     }
 
     /// Give the route up before dispatch: abort the classifier lifecycle with
@@ -711,11 +699,7 @@ impl RoutingHost {
                 let (metadata, stream) = self
                     .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
                     .await?;
-                Ok(PrefillDispatch {
-                    metadata,
-                    stream,
-                    booking: None,
-                })
+                Ok(PrefillDispatch { metadata, stream })
             }
         }
     }

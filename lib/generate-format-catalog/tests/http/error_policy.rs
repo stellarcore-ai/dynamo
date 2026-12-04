@@ -158,7 +158,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                     .await;
                     assert_eq!(
                         response.status().as_u16(),
-                        if streaming && after_dispatch {
+                        if streaming && after_dispatch && metric != Validation {
                             200
                         } else {
                             status
@@ -183,7 +183,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                         .await
                         .unwrap();
                     let body = String::from_utf8(bytes.to_vec()).unwrap();
-                    let body = if streaming && after_dispatch {
+                    let body = if streaming && after_dispatch && metric != Validation {
                         body.lines()
                             .find_map(|line| line.strip_prefix("data: "))
                             .unwrap()

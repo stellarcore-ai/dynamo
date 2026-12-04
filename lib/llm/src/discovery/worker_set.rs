@@ -230,6 +230,7 @@ pub struct WorkerSet {
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    pub(crate) generate_tokenizer: Option<crate::tokenizers::Tokenizer>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -283,6 +284,7 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
+            generate_tokenizer: None,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -298,6 +300,12 @@ impl WorkerSet {
     /// Attach the token-level engine served by this worker set's generate formats.
     pub fn with_generate_engine(mut self, engine: GenerateStreamingEngine) -> Self {
         self.generate_engine = Some(engine);
+        self
+    }
+
+    /// Reuse this worker set's tokenizer to continue native text across attempts.
+    pub fn with_generate_tokenizer(mut self, tokenizer: crate::tokenizers::Tokenizer) -> Self {
+        self.generate_tokenizer = Some(tokenizer);
         self
     }
 
@@ -611,6 +619,7 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
+            generate_tokenizer: self.generate_tokenizer.clone(),
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
