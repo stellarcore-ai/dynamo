@@ -656,6 +656,10 @@ pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
     backend(BackendError::CannotConnect, message)
 }
 
+pub(crate) fn disconnected(message: impl Into<String>) -> DynamoError {
+    backend(BackendError::Disconnected, message)
+}
+
 pub(crate) fn connection_timeout(message: impl Into<String>) -> DynamoError {
     backend(BackendError::ConnectionTimeout, message)
 }

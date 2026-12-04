@@ -199,3 +199,229 @@ async fn validation_after_native_output_stays_in_the_event_stream() {
     let frames = std::str::from_utf8(&bytes).unwrap();
     assert!(frames.find("output_ids").unwrap() < frames.find("late validation").unwrap());
 }
+
+#[tokio::test(start_paused = true)]
+async fn native_headers_and_keepalive_are_bounded_during_dispatch_or_prefill() {
+    use dynamo_llm::http::service::service_v2::BackendErrorCheck;
+    use std::time::Duration;
+
+    struct SlowWorker {
+        dispatch: Duration,
+    }
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for SlowWorker {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            tokio::time::sleep(self.dispatch).await;
+            let remaining = Duration::from_secs(40) - self.dispatch;
+            let stream = futures::stream::once(async move {
+                tokio::time::sleep(remaining).await;
+                Annotated::from_data(
+                    dynamo_sglang_generate::inspect(
+                        json!({
+                            "output_ids":[9], "meta_info":{"finish_reason":{"type":"length"}}
+                        }),
+                        false,
+                    )
+                    .unwrap()
+                    .output,
+                )
+            });
+            Ok(ResponseStream::new(Box::pin(stream), req.context()))
+        }
+    }
+    for check in [
+        BackendErrorCheck::Bounded(Duration::from_secs(2)),
+        BackendErrorCheck::Skip,
+    ] {
+        for dispatch in [
+            Duration::from_secs(40),
+            Duration::ZERO,
+            Duration::from_secs(1),
+        ] {
+            let state = service_v2::HttpService::builder()
+                .streaming_backend_error_check(check)
+                .sse_keep_alive(Duration::from_secs(15))
+                .build()
+                .unwrap()
+                .state_clone();
+            let start = tokio::time::Instant::now();
+            let response = respond(
+                state,
+                sglang(),
+                Arc::new(SlowWorker { dispatch }),
+                json!({"input_ids":[1],"stream":true}),
+                HeaderMap::new(),
+            )
+            .await;
+            let headers = start.elapsed();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                headers,
+                if matches!(check, BackendErrorCheck::Skip) {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(2)
+                }
+            );
+            let mut body = response.into_body().into_data_stream();
+            let heartbeat = body.next().await.unwrap().unwrap();
+            assert!(heartbeat.starts_with(b":"));
+            assert_eq!(start.elapsed(), headers + Duration::from_secs(15));
+            let mut output = Vec::new();
+            while let Some(bytes) = body.next().await {
+                output.extend(bytes.unwrap());
+            }
+            assert!(
+                std::str::from_utf8(&output)
+                    .unwrap()
+                    .contains("\"output_ids\":[9]")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_prefill_disconnect_before_output_retries_on_a_replacement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Workers(AtomicUsize);
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for Workers {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            assert_eq!(req.token_ids.as_slice(), &[1, 2]);
+            let event = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => Annotated::from_err(
+                    DynamoError::builder()
+                        .error_type(dynamo_runtime::error::ErrorType::Backend(
+                            dynamo_runtime::error::BackendError::Disconnected,
+                        ))
+                        .message("prefill peer closed before headers")
+                        .build(),
+                ),
+                1 => Annotated::from_data(
+                    dynamo_sglang_generate::inspect(
+                        json!({
+                            "output_ids":[9], "meta_info":{"finish_reason":{"type":"length"}}
+                        }),
+                        false,
+                    )?
+                    .output,
+                ),
+                _ => panic!("unexpected third attempt"),
+            };
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([event])),
+                req.context(),
+            ))
+        }
+    }
+    struct Routed(Arc<Migration>, Arc<Workers>);
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for Routed {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            self.0.generate(req, self.1.clone()).await
+        }
+    }
+    let state = state();
+    let workers = Arc::new(Workers::default());
+    let route = Arc::new(Routed(
+        Migration::new(1, None, "test-model".into(), state.metrics_clone()),
+        workers.clone(),
+    ));
+    let response = respond(
+        state,
+        sglang(),
+        route,
+        json!({"input_ids":[1,2],"sampling_params":{"max_new_tokens":1}}),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["output_ids"], json!([9]));
+    assert_eq!(workers.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_dispatch_failure_emits_a_native_error_after_headers() {
+    struct DelayedFailure;
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for DelayedFailure {
+        async fn generate(&self, _: Input) -> Result<Output, Error> {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            Err(DynamoError::builder()
+                .error_type(dynamo_runtime::error::ErrorType::Backend(
+                    dynamo_runtime::error::BackendError::EngineShutdown,
+                ))
+                .message("private shutdown details")
+                .build()
+                .into())
+        }
+    }
+    let response = respond(
+        state(),
+        sglang(),
+        Arc::new(DelayedFailure),
+        json!({"input_ids":[1],"stream":true}),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let frames = std::str::from_utf8(&bytes).unwrap();
+    assert!(frames.contains("\"code\":503"), "{frames}");
+    assert!(!frames.contains("private shutdown details"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_stream_with_unset_or_zero_peek_sends_headers_before_worker_validation() {
+    use std::time::Duration;
+
+    struct DelayedValidation;
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for DelayedValidation {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            let output = futures::stream::once(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Annotated::from_err(
+                    DynamoError::builder()
+                        .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
+                        .message("input exceeds the deployment limit")
+                        .build(),
+                )
+            });
+            Ok(ResponseStream::new(Box::pin(output), req.context()))
+        }
+    }
+
+    for setting in [None, Some("0")] {
+        let state = temp_env::with_var("DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS", setting, || {
+            service_v2::HttpService::builder()
+                .build()
+                .unwrap()
+                .state_clone()
+        });
+        let start = tokio::time::Instant::now();
+        let response = respond(
+            state,
+            sglang(),
+            Arc::new(DelayedValidation),
+            json!({"input_ids":[1],"stream":true}),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let frames = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            frames.contains("input exceeds the deployment limit"),
+            "{frames}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+}

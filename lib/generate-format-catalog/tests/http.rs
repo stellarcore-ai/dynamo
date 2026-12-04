@@ -89,6 +89,9 @@ async fn respond_with_tokenizer(
 
 fn state() -> Arc<service_v2::State> {
     service_v2::HttpService::builder()
+        .streaming_backend_error_check(service_v2::BackendErrorCheck::Bounded(
+            std::time::Duration::from_secs(2),
+        ))
         .build()
         .unwrap()
         .state_clone()

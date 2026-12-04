@@ -140,6 +140,7 @@ impl PrefillRouter {
             model_manager,
             decode_router_mode,
             false,
+            false,
             kv_cache_block_size,
             kv_router_config,
             SelectionPolicySource::Registry,
@@ -172,6 +173,7 @@ impl PrefillRouter {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
             decode_supports_prefill_cancellation: false,
+            private_decode_retry_ids: false,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy: make_conditional_disagg_policy(None),
@@ -193,6 +195,7 @@ impl PrefillRouter {
         model_manager: Arc<ModelManager>,
         decode_router_mode: RouterMode,
         decode_supports_prefill_cancellation: bool,
+        private_decode_retry_ids: bool,
         kv_cache_block_size: u32,
         kv_router_config: Option<KvRouterConfig>,
         selection_policy: SelectionPolicySource,
@@ -226,6 +229,7 @@ impl PrefillRouter {
             cancel_token: cancel_token.clone(),
             decode_router_mode,
             decode_supports_prefill_cancellation,
+            private_decode_retry_ids,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy,
@@ -942,6 +946,7 @@ mod tests {
             Arc::new(ModelManager::new()),
             RouterMode::RoundRobin,
             false,
+            false,
             16,
             None,
             SelectionPolicySource::Registry,
@@ -1250,6 +1255,7 @@ mod tests {
             Arc::new(ModelManager::new()),
             RouterMode::KV,
             false,
+            false,
             64,
             None,
             SelectionPolicySource::Registry,
@@ -1368,6 +1374,7 @@ mod tests {
     /// as the first stream item, then streams token 7. The token is not
     /// terminal, so it is not held back while prefill is in flight.
     struct UnreachableDecodeHost {
+        held_worker_ids: Option<std::sync::Mutex<std::collections::HashSet<String>>>,
         stream: bool,
         failures: std::sync::atomic::AtomicU32,
     }
@@ -1384,6 +1391,17 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+            if let Some(held) = &self.held_worker_ids {
+                let wire_id = request
+                    .get_optional::<std::sync::OnceLock<String>>("dynamo.worker_request_id")
+                    .map_err(anyhow::Error::msg)?
+                    .and_then(|id| id.get().cloned())
+                    .unwrap_or_else(|| request.id().to_string());
+                anyhow::ensure!(
+                    held.lock().unwrap().insert(wire_id),
+                    "duplicate decode request ID"
+                );
+            }
             use std::sync::atomic::Ordering;
             if self
                 .failures
@@ -1590,6 +1608,7 @@ mod tests {
             Arc::new(ModelManager::new()),
             RouterMode::KV,
             false,
+            hard_kill,
             64,
             None,
             SelectionPolicySource::Registry,
@@ -1625,6 +1644,7 @@ mod tests {
         for streamed in [false, true] {
             let decode = |failures: u32| UnreachableDecodeHost {
                 stream: streamed,
+                held_worker_ids: hard_kill.then(Default::default),
                 failures: failures.into(),
             };
             let id = uuid::Uuid::new_v4().to_string();

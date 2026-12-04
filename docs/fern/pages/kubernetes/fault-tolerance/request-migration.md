@@ -122,9 +122,14 @@ replacement. Without tokenizer assets, token-only output remains resumable. A wo
 already sent a text field needs frontend tokenizer assets for a midstream retry, even if the
 first text delta was empty.
 
-Streaming responses wait for the first client-visible event before sending headers. An engine
-input-validation failure before that event returns HTTP 400 with the native error body.
-Validation failures after output has started are sent as stream errors.
+Streaming Generate shares the frontend pre-commit policy (`DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS`).
+With the variable unset or set to `0`, streaming Generate sends headers immediately. A worker
+validation error received after that point is delivered as an SSE error event.
+A positive numeric window bounds time spent on both dispatch and the first client-visible event. An engine
+validation error observed in that window returns HTTP 400. After the window elapses, the frontend
+sends HTTP 200 and emits SSE keep-alives at `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` while waiting
+for output. Errors after headers are sent are delivered in the stream. Setting the peek policy to
+`until-first-event` waits for the first event before sending headers.
 
 Sessions, guided or seeded sampling,
 log-probability captures and unknown native extensions cannot continue from token IDs alone.

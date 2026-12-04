@@ -278,6 +278,7 @@ pub struct PrefillRouter {
     decode_router_mode: RouterMode,
     session_affinity_ttl: Option<std::time::Duration>,
     decode_supports_prefill_cancellation: bool,
+    private_decode_retry_ids: bool,
 
     session_affinity_mode: SessionAffinityMode,
     conditional_disagg_policy: Box<dyn ConditionalDisaggPolicy>,
@@ -421,6 +422,14 @@ impl
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         // Extract request data while preserving context
         let (mut req, mut context) = request.into_parts();
+        // A failed prefill can leave the previous decode alive on the same rank.
+        // Keep the logical ID locally, but address the replacement and its abort
+        // with an independent ID on the worker transport.
+        if self.private_decode_retry_ids
+            && get_route_trace_context(&context).is_some_and(|trace| trace.attempt() > 0)
+        {
+            defer_worker_request_id(&mut context).get_or_init(|| uuid::Uuid::new_v4().to_string());
+        }
         let request_id = context.id().to_string();
         let engine_ctx = context.context();
 

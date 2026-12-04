@@ -21,8 +21,9 @@ use axum::{
 };
 use dynamo_runtime::error::DynamoError;
 use dynamo_runtime::pipeline::{AsyncEngineContext, AsyncEngineContextProvider, Context};
-use futures::{Stream, StreamExt, pin_mut};
+use futures::{FutureExt, Stream, StreamExt, pin_mut};
 use serde_json::Value;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use super::disconnect::{
@@ -94,7 +95,13 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let failure = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
+    let failure = match error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<DispatchFailure>())
+    {
+        Some(open) => format.worker_error(open.0.as_ref(), ErrorPhase::Dispatch),
+        None => format.worker_error(error, ErrorPhase::Stream { cancelled: false }),
+    };
     let mut body = format.worker_error_body(&failure);
     if failure.kind == ErrorType::Unavailable
         && super::error::find_canonical_error_in_chain(error)
@@ -491,6 +498,41 @@ fn events(
     }
 }
 
+/// A single deadline covers both the dispatch handshake and the first visible
+/// event. Expiration leaves the pinned operation available to the SSE body.
+async fn within_window<F: std::future::Future>(
+    deadline: Option<Instant>,
+    work: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(end) if end <= Instant::now() => work.now_or_never(),
+        Some(end) => tokio::time::timeout_at(end, work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("native generate dispatch failed: {0}")]
+struct DispatchFailure(#[source] anyhow::Error);
+
+fn native_sse(
+    stream: impl Stream<Item = Result<Event, axum::Error>> + Send + 'static,
+    context: Arc<dyn AsyncEngineContext>,
+    guard: super::metrics::InflightGuard,
+    handle: ConnectionHandle,
+    format: SharedFormat,
+    state: &service_v2::State,
+) -> Response {
+    let stream = monitor_for_disconnects_with_error(stream, context, guard, handle, move |error| {
+        stream_error(&format, error)
+    });
+    let mut response = Sse::new(stream);
+    if let Some(interval) = state.sse_keep_alive() {
+        response = response.keep_alive(KeepAlive::default().interval(interval));
+    }
+    response.into_response()
+}
+
 struct Dispatch {
     inflight_guard: super::metrics::InflightGuard,
     collector: GenerateMetricCollector,
@@ -525,10 +567,54 @@ impl Dispatch {
             error_response(&format, CANCELLED, "request was cancelled")
         };
         let request_context = context.context();
-        let Some(generate_result) =
-            run_until_killed(request_context.as_ref(), engine.generate(context)).await
+        use service_v2::BackendErrorCheck;
+        let check = state.streaming_backend_error_check();
+        let deadline = match (streaming, check) {
+            (true, BackendErrorCheck::Skip) => Some(Instant::now()),
+            (true, BackendErrorCheck::Bounded(window)) => Some(Instant::now() + window),
+            _ => None,
+        };
+        let mut opening = Box::pin(async move { engine.generate(context).await });
+        let Some(opened) = run_until_killed(
+            request_context.as_ref(),
+            within_window(deadline, &mut opening),
+        )
+        .await
         else {
             return cancelled(&mut inflight_guard);
+        };
+        let Some(generate_result) = opened else {
+            // The dispatch itself can wait for PD routing/admission. Move the
+            // same future into the body so keep-alives can run during that wait.
+            let late_state = state.clone();
+            let late_format = format.clone();
+            let stream = async_stream::try_stream! {
+                let worker = opening.await.map_err(|err| {
+                    if late_format.worker_error(err.as_ref(), ErrorPhase::Dispatch).kind == ErrorType::Overload {
+                        late_state.metrics_clone().inc_rejection(&model, super::metrics::Endpoint::Generate);
+                    }
+                    axum::Error::new(DispatchFailure(err))
+                })?;
+                let worker_ctx = worker.context();
+                let worker = worker.map(move |mut item| { collector.observe(&mut item); item });
+                let mut output = Box::pin(events(worker, exchange));
+                loop {
+                    match run_until_killed(worker_ctx.as_ref(), output.next()).await {
+                        Some(Some(item)) => yield item?,
+                        Some(None) => break,
+                        None => Err(axum::Error::new(DynamoError::builder()
+                            .class(dynamo_runtime::error::ErrorClass::Cancelled).build()))?,
+                    }
+                }
+            };
+            return native_sse(
+                stream,
+                request_context,
+                inflight_guard,
+                stream_handle,
+                format,
+                &state,
+            );
         };
         if request_context.is_killed() {
             return cancelled(&mut inflight_guard);
@@ -604,29 +690,34 @@ impl Dispatch {
         // Native workers can validate PD input length after opening the backend
         // stream. Ignore internal handoff annotations until the first client event.
         let mut stream = Box::pin(events(stream, exchange));
-        let first = async {
-            match super::disconnect::backend_stream_timeout() {
-                Some(limit) => tokio::time::timeout(limit, stream.next()).await,
-                None => Ok(stream.next().await),
+        let first = if check == BackendErrorCheck::Skip {
+            None
+        } else {
+            let first = async {
+                match super::disconnect::backend_stream_timeout() {
+                    Some(limit) => tokio::time::timeout(limit, stream.next()).await,
+                    None => Ok(stream.next().await),
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                result = run_until_killed(request_context.as_ref(), within_window(deadline, first)) => result,
+                _ = engine_context.killed() => None,
+            };
+            match result {
+                None => return cancelled(&mut inflight_guard),
+                Some(None) => None,
+                Some(Some(Ok(event))) => event,
+                Some(Some(Err(_))) => {
+                    engine_context.kill();
+                    inflight_guard.mark_error(ErrorType::ResponseTimeout);
+                    return error_response(
+                        &format,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "backend response timed out",
+                    );
+                }
             }
-        };
-        let first = tokio::select! {
-            biased;
-            result = run_until_killed(request_context.as_ref(), first) => result,
-            _ = engine_context.killed() => None,
-        };
-        let first = match first {
-            None => return cancelled(&mut inflight_guard),
-            Some(Err(_)) => {
-                engine_context.kill();
-                inflight_guard.mark_error(ErrorType::ResponseTimeout);
-                return error_response(
-                    &format,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "backend response timed out",
-                );
-            }
-            Some(Ok(first)) => first,
         };
         if let Some(Err(error)) = &first {
             let failure = format.worker_error(
@@ -641,18 +732,14 @@ impl Dispatch {
             }
         }
         let stream = futures::stream::iter(first).chain(stream);
-        let stream = monitor_for_disconnects_with_error(
+        native_sse(
             stream,
             engine_context,
             inflight_guard,
             stream_handle,
-            move |error| stream_error(&format, error),
-        );
-        let mut response = Sse::new(stream);
-        if let Some(keep_alive) = state.sse_keep_alive() {
-            response = response.keep_alive(KeepAlive::default().interval(keep_alive));
-        }
-        response.into_response()
+            format,
+            &state,
+        )
     }
 }
 

@@ -589,11 +589,39 @@ async fn next_response(
     }
 }
 
+fn peer_disconnected(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(transport) = err.downcast_ref::<hyper::Error>()
+            && (transport.is_incomplete_message() || transport.is_closed())
+        {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<io::Error>()
+            && matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotConnected
+            )
+        {
+            return true;
+        }
+        cause = err.source();
+    }
+    false
+}
+
 fn request_error(error: reqwest::Error) -> DynamoError {
     if error.is_timeout() {
         client::connection_timeout(format!("SGLang /generate HTTP request timed out: {error}"))
     } else if error.is_connect() {
         client::cannot_connect(format!("could not connect to SGLang /generate: {error}"))
+    } else if peer_disconnected(&error) {
+        client::disconnected(format!("SGLang /generate peer disconnected: {error}"))
     } else {
         client::protocol_error(format!("SGLang /generate HTTP request failed: {error}"))
     }
@@ -1016,6 +1044,26 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn native_prefill_peer_exit_before_headers_is_migratable() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert!(conn.read(&mut request).await.unwrap() > 0);
+            // The engine exits after receiving the request but before its headers.
+        });
+        let error = native_http(port)
+            .open(json!({"input_ids":[1]}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason().as_str(), "backend.disconnected");
+        server.await.unwrap();
     }
 
     #[tokio::test]
