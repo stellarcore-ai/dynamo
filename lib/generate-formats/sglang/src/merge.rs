@@ -249,6 +249,46 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
         })
     }
 
+    fn replay(
+        &self,
+        request: &PreprocessedRequest,
+    ) -> Option<dynamo_llm::generate_format::NativeReplay> {
+        let body = request.extra_args.as_ref()?.get(PAYLOAD_KEY)?.as_object()?;
+        let sampling = body.get("sampling_params")?.as_object()?;
+        // Unknown extensions, prompt/sequence captures, guided decoding and
+        // stateful samplers need more state than the delivered token prefix.
+        let simple = body.iter().all(|(key, value)| match key.as_str() {
+            "sampling_params" | "rid" | "stream" | "cache_salt" => true,
+            "return_logprob" | "return_hidden_states" => value == &Value::Bool(false),
+            _ => false,
+        }) && sampling.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "max_new_tokens"
+                    | "min_new_tokens"
+                    | "temperature"
+                    | "top_p"
+                    | "top_k"
+                    | "min_p"
+                    | "ignore_eos"
+                    | "n"
+                    | "stop_token_ids"
+            )
+        });
+        (simple && request.stop_conditions.max_tokens.is_some()).then_some(
+            dynamo_llm::generate_format::NativeReplay {
+                prepare: prepare_replay,
+                can_checkpoint: |data, ids| {
+                    !ids.is_empty()
+                        || data[RESPONSE_KEY]["text"]
+                            .as_str()
+                            .is_none_or(str::is_empty)
+                },
+                rebase: rebase_native_response,
+            },
+        )
+    }
+
     fn ambiguous_model_message(&self) -> &'static str {
         "multiple SGLang models are registered; configure a model-specific generate endpoint"
     }
@@ -271,6 +311,47 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
 
     fn error_body(&self, _status: StatusCode, message: &str) -> Value {
         self.codec.error_body(message)
+    }
+}
+
+fn prepare_replay(request: &mut PreprocessedRequest) {
+    // Eligibility checked the envelope and an explicit maximum during binding.
+    let sampling = &mut request.extra_args.as_mut().unwrap()[PAYLOAD_KEY]["sampling_params"];
+    sampling["max_new_tokens"] = json!(request.stop_conditions.max_tokens);
+    if let Some(min) = request.stop_conditions.min_tokens {
+        sampling["min_new_tokens"] = Value::from(min);
+    }
+}
+
+fn rebase_native_response(data: &mut Value, prefix: u32) {
+    let Some(response) = data.get_mut(RESPONSE_KEY) else {
+        return;
+    };
+    if let Some(prompt) = response
+        .get_mut("prompt_token_ids")
+        .and_then(Value::as_array_mut)
+    {
+        prompt.truncate(prompt.len().saturating_sub(prefix as usize));
+    }
+    let Some(meta) = response.get_mut("meta_info") else {
+        return;
+    };
+    let prefix = u64::from(prefix);
+    let prompt = meta["prompt_tokens"]
+        .as_u64()
+        .map(|n| n.saturating_sub(prefix));
+    if let Some(prompt) = prompt {
+        meta["prompt_tokens"] = Value::from(prompt);
+        if let Some(cached) = meta["cached_tokens"].as_u64() {
+            meta["cached_tokens"] = Value::from(cached.min(prompt));
+        }
+    }
+    for path in ["/completion_tokens", "/finish_reason/length"] {
+        if let Some(slot) = meta.pointer_mut(path)
+            && let Some(n) = slot.as_u64()
+        {
+            *slot = Value::from(n.saturating_add(prefix));
+        }
     }
 }
 

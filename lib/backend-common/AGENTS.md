@@ -275,7 +275,13 @@ engines run an analogous protocol with their own KV transfer transport.
 NIXL/KV transfers are done, `Some(false)` while they're pulling. The
 `Worker` owns the mode-gate, the poll loop, and the timeout. Engines that
 can't introspect leave the default `Ok(None)` (wait the budget);
-aggregated/decode engines are never polled (drain is prefill-only).
+aggregated and decode engines are never polled for KV transfer status.
+
+Decode workers close network admission on shutdown and track existing requests
+from admission through the end of the response stream. After the discovery
+grace period, they wait up to `DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` minus
+the five-second cleanup reserve. Requests still active at that point receive
+a migratable engine shutdown error.
 
 `PrefillResult` and `BootstrapInfo` are re-exported from
 `dynamo-backend-common` so engines don't need a separate `dynamo-llm`

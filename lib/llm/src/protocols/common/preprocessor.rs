@@ -401,6 +401,11 @@ pub struct PreprocessedRequest {
     #[serde(default)]
     pub model: String,
 
+    /// In-process format contract chosen when the frontend binds a native request.
+    #[builder(default, setter(skip))]
+    #[serde(skip)]
+    pub(crate) replay_policy: crate::generate_format::ReplayPolicy,
+
     /// Attempt-local migration state. Frontend-only: it is neither serialized
     /// to workers nor exposed as a caller-controlled routing hint.
     #[builder(default)]

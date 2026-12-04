@@ -1984,3 +1984,121 @@ async fn vllm_lpx_prefill_router_preserves_handoff_failure_and_cancellation() {
     .await
     .expect("process scenario exceeded its overall deadline");
 }
+
+fn decode_request(
+    env: &Environment,
+) -> dynamo_runtime::pipeline::Context<dynamo_backend_common::PreprocessedRequest> {
+    let mut request = env.request("decode-drain", 8);
+    request.bootstrap_info = Some(dynamo_backend_common::BootstrapInfo {
+        bootstrap_host: "localhost".into(),
+        bootstrap_port: 8999,
+        bootstrap_room: 1,
+        handoff_id: None,
+    });
+    request
+}
+
+#[tokio::test]
+async fn sglang_decode_shutdown_drains_existing_stream() {
+    let mut env = Environment::new().await;
+    env.child_env
+        .push(("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "10"));
+    let control = Controller::default();
+    let mode = DisaggregationMode::Decode;
+    let mut peer = sglang::Fixture::start(
+        control.clone(),
+        FixtureConfig {
+            model: env.model.clone(),
+            disaggregation_mode: mode,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut child = env.spawn_with_grace::<sglang::Fixture>(&peer.endpoint(), mode, 0);
+    let router = env.ready("backend").await;
+    let handle = control.next_request(hold_after_token());
+    let request = decode_request(&env);
+
+    let mut stream = router.generate(request).await.unwrap();
+    let first = bounded("first decode chunk", stream.next()).await.unwrap();
+    assert!(!first.into_data().unwrap().unwrap().token_ids.is_empty());
+    bounded("decode at checkpoint", handle.wait(Event::Checkpoint)).await;
+    child.signal(libc::SIGTERM);
+    env.withdrawn("backend", &router).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.release();
+    let tail = outputs(stream).await;
+    assert!(
+        tail.iter()
+            .flatten()
+            .any(|output| matches!(output.finish_reason, Some(FinishReason::Length))),
+        "{tail:?}"
+    );
+    assert!(child.exit().await.success(), "{}", child.logs());
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn sglang_decode_drain_deadline_migrates_to_replacement() {
+    let mut env = Environment::new().await;
+    // Six seconds minus the five-second cleanup reserve leaves one second to drain.
+    env.child_env
+        .push(("DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT", "6"));
+    let mode = DisaggregationMode::Decode;
+    let config = || FixtureConfig {
+        model: env.model.clone(),
+        disaggregation_mode: mode,
+        ..Default::default()
+    };
+    let control = Controller::default();
+    let mut peer = sglang::Fixture::start(control.clone(), config()).await;
+    let mut child = env.spawn_with_grace::<sglang::Fixture>(&peer.endpoint(), mode, 0);
+    let router = env.ready("backend").await;
+    let handle = control.next_request(hold_after_token());
+    let request = decode_request(&env);
+    let migration = dynamo_llm::migration::Migration::new(
+        1,
+        None,
+        env.model.clone(),
+        Arc::new(dynamo_llm::http::service::metrics::Metrics::new()),
+    );
+    let mut stream = migration.generate(request, router.clone()).await.unwrap();
+    let first = bounded("decode first token", stream.next())
+        .await
+        .unwrap()
+        .into_data()
+        .unwrap()
+        .unwrap();
+    bounded("decode checkpoint", handle.wait(Event::Checkpoint)).await;
+    let reserve_control = Controller::default();
+    let reserve_handle = reserve_control.next_request(Default::default());
+    let mut reserve_peer = sglang::Fixture::start(reserve_control, config()).await;
+    let mut reserve = env.spawn_with_grace::<sglang::Fixture>(&reserve_peer.endpoint(), mode, 0);
+    bounded("both decode workers routable", async {
+        while router.selectable_worker_ids().map_or(0, |ids| ids.len()) != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let signalled = Instant::now();
+    child.signal(libc::SIGTERM);
+    let tail = outputs(stream)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(signalled.elapsed() >= Duration::from_secs(1));
+    assert!(reserve_handle.reached(Event::Received));
+    assert_eq!(
+        first.token_ids.len() + tail.iter().map(|out| out.token_ids.len()).sum::<usize>(),
+        8
+    );
+    assert!(
+        tail.iter()
+            .any(|out| matches!(out.finish_reason, Some(FinishReason::Length)))
+    );
+    assert!(child.exit().await.success());
+    reserve.shutdown().await;
+    peer.shutdown().await;
+    reserve_peer.shutdown().await;
+}

@@ -46,6 +46,12 @@ pub(crate) mod realtime;
 /// `completion_usage_mut` lets it take the replayed tokens back out of a retried
 /// attempt's reported prompt.
 pub(crate) trait HasTokenIds {
+    fn native_data(&self) -> Option<&serde_json::Value> {
+        None
+    }
+    fn native_data_mut(&mut self) -> Option<&mut serde_json::Value> {
+        None
+    }
     fn token_ids(&self) -> &[TokenIdType];
     fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink>;
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint>;
@@ -68,6 +74,12 @@ impl HasTokenIds for BackendOutput {
 }
 
 impl HasTokenIds for LLMEngineOutput {
+    fn native_data(&self) -> Option<&serde_json::Value> {
+        self.engine_data.as_ref()
+    }
+    fn native_data_mut(&mut self) -> Option<&mut serde_json::Value> {
+        self.engine_data.as_mut()
+    }
     fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
@@ -456,6 +468,12 @@ where
             }
             retries_left = 0;
         }
+        if matches!(
+            preprocessed_request.replay_policy,
+            crate::generate_format::ReplayPolicy::Disabled
+        ) {
+            retries_left = 0;
+        }
         if has_generation_artifact(&preprocessed_request) {
             if retries_left > 0 {
                 tracing::warn!(
@@ -588,8 +606,14 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
+            let mut payload = self.request.clone();
+            if self.replayed_prompt_tokens() > 0
+                && let crate::generate_format::ReplayPolicy::Native(replay) = payload.replay_policy
+            {
+                (replay.prepare)(&mut payload);
+            }
             let mut request = Context::with_id_and_metadata(
-                self.request.clone(),
+                payload,
                 self.context.id().to_string(),
                 self.metadata.clone(),
             );
@@ -827,6 +851,22 @@ where
         // last known-good buffered IDs and stop-filter text, never stale state.
         self.request.jail_seed = llm_engine_output.decoder_checkpoint().cloned();
         let output_len = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
+        if let crate::generate_format::ReplayPolicy::Native(replay) = self.request.replay_policy
+            && (self
+                .request
+                .stop_conditions
+                .max_tokens
+                .is_some_and(|limit| output_len >= limit)
+                || llm_engine_output
+                    .native_data()
+                    .is_some_and(|data| !(replay.can_checkpoint)(data, token_ids)))
+        {
+            // No continuation budget remains, or the format delivered output
+            // that cannot be reconstructed from the available token IDs.
+            self.attempts.disable();
+            self.release_replay_prompt_if_final();
+            return;
+        }
         if self.exceed_max_seq_len(output_len) {
             return;
         }
@@ -871,6 +911,14 @@ where
     fn rebase_usage(&self, response: &mut Annotated<Resp>) {
         if self.replayed_tokens == 0 {
             return;
+        }
+        if let crate::generate_format::ReplayPolicy::Native(replay) = self.request.replay_policy
+            && let Some(data) = response
+                .data
+                .as_mut()
+                .and_then(HasTokenIds::native_data_mut)
+        {
+            (replay.rebase)(data, self.replayed_tokens);
         }
         let Some(usage) = response
             .data

@@ -743,3 +743,117 @@ async fn streaming_preserves_json_bytes_and_event_order() {
 
 #[path = "http/error_policy.rs"]
 mod error_policy;
+
+#[tokio::test]
+async fn stopped_worker_with_no_replacement_is_unavailable() {
+    let shutdown = dynamo_runtime::error::ErrorType::Backend(
+        dynamo_runtime::error::BackendError::EngineShutdown,
+    );
+    for streaming in [false, true] {
+        let failure = DynamoError::builder()
+            .error_type(shutdown)
+            .message("private detail")
+            .build();
+        let response = respond(
+            state(),
+            sglang(),
+            Arc::new(ReplayEngine(vec![Annotated::from_err(failure)], false)),
+            serde_json::json!({"input_ids":[1],"stream":streaming}),
+            HeaderMap::new(),
+        )
+        .await;
+        assert!(response.headers().get("retry-after").is_none());
+        if streaming {
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(text.contains("\"code\":503"), "{text}");
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+}
+
+/// The first decode worker streams one token, then reaches its shutdown deadline.
+/// The replacement must see the delivered prefix and only the remaining budget.
+#[tokio::test]
+async fn native_generate_migrates_the_delivered_prefix_on_shutdown() {
+    use dynamo_llm::migration::Migration;
+    use dynamo_runtime::pipeline::Operator;
+
+    struct Decoder;
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for Decoder {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            let resumed = req.token_ids.len() > 1;
+            let native_limit = req.extra_args.as_ref().unwrap()["sglang_tito"]["sampling_params"]["max_new_tokens"].as_u64().unwrap();
+            assert_eq!(native_limit, if resumed { 1 } else { 2 });
+            let chunk = if resumed {
+                assert_eq!(&**req.token_ids, &[1, 5]);
+                serde_json::json!({"output_ids":[6],"meta_info":{"prompt_tokens":2,"completion_tokens":1,"finish_reason":{"type":"length","length":1}}})
+            } else {
+                serde_json::json!({"output_ids":[5],"meta_info":{"prompt_tokens":1,"completion_tokens":1}})
+            };
+            let mut events = vec![Annotated::from_data(
+                dynamo_sglang_generate::inspect(chunk, false)
+                    .unwrap()
+                    .output,
+            )];
+            if !resumed {
+                events.push(Annotated::from_err(
+                    DynamoError::builder()
+                        .error_type(dynamo_runtime::error::ErrorType::Backend(
+                            dynamo_runtime::error::BackendError::EngineShutdown,
+                        ))
+                        .message("worker drained")
+                        .build(),
+                ));
+            }
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter(events)),
+                req.context(),
+            ))
+        }
+    }
+    struct Routed(Arc<Migration>);
+    #[async_trait::async_trait]
+    impl AsyncEngine<Input, Output, Error> for Routed {
+        async fn generate(&self, req: Input) -> Result<Output, Error> {
+            self.0.generate(req, Arc::new(Decoder)).await
+        }
+    }
+    for (limit, extra) in [
+        (1, None),
+        (0, None),
+        (
+            1,
+            Some(("json_schema", serde_json::json!({"type":"object"}))),
+        ),
+    ] {
+        let state = state();
+        let route = Arc::new(Routed(Migration::new(
+            limit,
+            None,
+            "test-model".into(),
+            state.metrics_clone(),
+        )));
+        let mut payload =
+            serde_json::json!({"input_ids":[1],"sampling_params":{"max_new_tokens":2}});
+        let replayable = extra.is_none() && limit > 0;
+        if let Some((key, value)) = extra {
+            payload["sampling_params"][key] = value;
+        }
+        let response = respond(state, sglang(), route, payload, HeaderMap::new()).await;
+        if replayable {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = json(response).await;
+            assert_eq!(body["output_ids"], serde_json::json!([5, 6]));
+            assert_eq!(body["meta_info"]["completion_tokens"], 2);
+            assert_eq!(body["meta_info"]["prompt_tokens"], 1);
+            assert_eq!(body["meta_info"]["finish_reason"]["length"], 2);
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+}

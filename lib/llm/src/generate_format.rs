@@ -164,6 +164,23 @@ pub trait GenerateExchange: Send {
     fn finish(&mut self) -> Result<Option<Value>, DynamoError>;
 }
 
+/// Format-owned continuation of an opaque native request. These hooks stay
+/// within the frontend. Workers receive an ordinary request for each attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeReplay {
+    pub prepare: fn(&mut PreprocessedRequest),
+    pub can_checkpoint: fn(&Value, &[u32]) -> bool,
+    pub rebase: fn(&mut Value, u32),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ReplayPolicy {
+    #[default]
+    Standard,
+    Native(NativeReplay),
+    Disabled,
+}
+
 /// One client-facing `/generate` wire format, linked into the frontend.
 pub trait GenerateFormat: Send + Sync + 'static {
     fn name(&self) -> &str;
@@ -173,6 +190,11 @@ pub trait GenerateFormat: Send + Sync + 'static {
 
     /// Frontend: start one client request.
     fn open(&self, request: ClientRequest<'_>) -> Result<Opened, ClientError>;
+
+    /// Opt in only when the decoded request can continue from delivered token IDs.
+    fn replay(&self, _request: &PreprocessedRequest) -> Option<NativeReplay> {
+        None
+    }
 
     /// SGLang accepts POST and PUT; vLLM's native endpoint accepts only POST.
     fn supports_put(&self) -> bool {

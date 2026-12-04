@@ -198,7 +198,7 @@ fn ended_by_engine_cleanup(
     is_cancelled && engine_cleanup.is_cancelled() && !ctx.is_stopped() && !ctx.is_killed()
 }
 
-fn engine_shutdown_error() -> DynamoError {
+pub(super) fn engine_shutdown_error() -> DynamoError {
     DynamoError::builder()
         .error_type(ErrorType::Backend(BackendError::EngineShutdown))
         .message("worker shut down before the request finished")

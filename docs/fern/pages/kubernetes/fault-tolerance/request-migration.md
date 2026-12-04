@@ -110,6 +110,16 @@ Request migration is **not supported** for requests that use guided decoding (st
 
 Migration preserves partial generations rather than restarting them, so individual worker failures become transparent to clients — the system continues operating with no token loss and no visible interruption, tunable per deployment via the migration limit.
 
+### Native SGLang Generate
+
+The native token-input `/generate` endpoint honors the frontend migration limit and sequence-length
+limit for requests with an explicit `max_new_tokens` and stateless sampling options. The replacement
+worker receives the prompt plus the tokens already delivered and the remaining output budget.
+The client keeps its original request ID and token counts. Sessions, guided or seeded sampling,
+log-probability captures and unknown native extensions cannot continue from token IDs alone.
+If the worker shuts down and the request cannot migrate, unary requests receive HTTP 503.
+An open event stream carries the 503 in its error event.
+
 ## Related Documentation
 
 - [Request Migration Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-migration-architecture.md) - Pipeline position, token-state tracking, and failure scenarios

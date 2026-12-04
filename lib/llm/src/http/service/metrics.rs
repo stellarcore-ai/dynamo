@@ -110,6 +110,7 @@ pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool 
     const UNAVAILABLE: &[DynamoErrorType] = &[
         DynamoErrorType::Unavailable,
         DynamoErrorType::WorkerUnavailable,
+        DynamoErrorType::Backend(dynamo_runtime::error::BackendError::EngineShutdown),
     ];
     const AVAILABLE: &[DynamoErrorType] = &[];
     dynamo_runtime::error::match_error_chain(err, UNAVAILABLE, AVAILABLE)

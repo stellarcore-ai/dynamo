@@ -460,6 +460,7 @@ pub struct Worker {
     engine_route_shutdown: CancellationToken,
     /// Cancelled as `engine.cleanup()` starts; see `EngineAdapter::with_engine_cleanup`.
     engine_cleanup: CancellationToken,
+    decode_drain: crate::decode_drain::DecodeDrain,
     /// KV-aware-routing publisher handles. Drained in `cleanup_once` while NATS is alive.
     publishers: Option<PublisherHandles>,
     /// Framework-owned lifecycle gauges. Set in `setup_publishing` after
@@ -497,6 +498,7 @@ impl Worker {
             engine_route_mutation: Arc::new(tokio::sync::Mutex::new(())),
             engine_route_shutdown: CancellationToken::new(),
             engine_cleanup: CancellationToken::new(),
+            decode_drain: Default::default(),
             publishers: None,
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
@@ -950,6 +952,7 @@ impl Worker {
     }
 
     async fn begin_engine_route_shutdown(&self) {
+        self.decode_drain.close();
         self.engine_route_shutdown.cancel();
         let _mutation = self.engine_route_mutation.lock().await;
         let mut lifecycle = self.engine_route_lifecycle.write().await;
@@ -1167,16 +1170,20 @@ impl Worker {
                 // the adapter directly, outside admission.
                 let admission_gate = self.admission_gate.get()?;
                 admission_gate.record_model_card(local_model.card());
-                let ingress = Ingress::for_engine_with_lifecycle_role(
-                    AdmissionEngine::new(admission_gate, engine_adapter.clone()),
-                    lifecycle_role,
-                )
-                .map_err(|e| {
-                    err(
-                        ErrorType::Backend(BackendError::Unknown),
-                        format!("ingress: {e}"),
-                    )
-                })?;
+                let admitted = AdmissionEngine::new(admission_gate, engine_adapter.clone());
+                let ingress_engine = if self.config.disaggregation_mode.is_decode() {
+                    self.decode_drain.ingress(admitted)
+                } else {
+                    admitted
+                };
+                let ingress =
+                    Ingress::for_engine_with_lifecycle_role(ingress_engine, lifecycle_role)
+                        .map_err(|e| {
+                            err(
+                                ErrorType::Backend(BackendError::Unknown),
+                                format!("ingress: {e}"),
+                            )
+                        })?;
                 let probe = Arc::new(crate::adapter::JsonProbeAdapter::new(engine_adapter));
                 (ingress, probe)
             }
@@ -1423,17 +1430,23 @@ impl Worker {
     /// Hold a prefill worker open until its KV transfers finish, so cleanup
     /// doesn't free GPU memory a decode peer is still pulling.
     ///
-    /// Prefill-only: aggregated/decode workers return immediately. Otherwise
+    /// Decode waits for all locally admitted streams. Aggregated workers return immediately. Prefill workers
     /// poll [`is_quiescent`](LLMEngine::is_quiescent) every
     /// `DRAIN_POLL_INTERVAL_S`, exiting on `Some(true)` or when the budget
     /// expires. Budget = `DYN_PREFILL_DRAIN_TIMEOUT_S` capped at
     /// `graceful_shutdown_timeout - CLEANUP_RESERVE_S`.
     async fn drain_until_idle_or_deadline(&self) {
+        let cap =
+            graceful_shutdown_timeout().saturating_sub(Duration::from_secs_f64(CLEANUP_RESERVE_S));
+        if self.config.disaggregation_mode.is_decode() {
+            self.decode_drain.wait(cap).await;
+            return;
+        }
         if !self.config.disaggregation_mode.is_prefill() {
             return;
         }
         let configured = drain_timeout_secs();
-        let cap = (graceful_shutdown_timeout().as_secs_f64() - CLEANUP_RESERVE_S).max(0.0);
+        let cap = cap.as_secs_f64();
         let budget = configured.min(cap);
         let deadline = std::time::Instant::now() + Duration::from_secs_f64(budget);
         let start = std::time::Instant::now();

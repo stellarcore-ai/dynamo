@@ -56,6 +56,13 @@ The defaults are sound for most deployments. Raise the relevant timeout only for
 
 <Step title="Enable migration so drained requests retry">
 
+For a Rust decode sidecar, shutdown closes local admission and withdraws the worker from discovery.
+After the grace period, the sidecar waits for admitted requests, including requests in its admission
+queue, up to `DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT` minus a five-second cleanup reserve.
+For a container stop timeout of 120 seconds, a five-second grace period and a 110-second worker timeout
+allow up to 105 additional seconds for decode. Keep the engine process alive until its sidecar exits.
+An engine that receives a simultaneous termination signal can end its streams earlier.
+
 Draining lets *current* requests finish during the grace period set by `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, but a request interrupted after the shutdown grace period expires or by an unexpected worker loss still needs somewhere to go. Enable [request migration](request-migration.md) on the Frontend for rolling upgrades and scale-downs as well, so eligible interrupted requests are retried on healthy workers. Set `DYN_MIGRATION_LIMIT` in the Frontend `env:` (or `--migration-limit` in its `args:`):
 
 ```yaml

@@ -95,7 +95,21 @@ fn stream_error(
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
     let failure = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
-    let body = format.worker_error_body(&failure).to_string();
+    let mut body = format.worker_error_body(&failure);
+    if failure.kind == ErrorType::Unavailable
+        && super::error::find_canonical_error_in_chain(error)
+            .is_some_and(|error| error.reason().as_str() == "backend.engine_shutdown")
+        && let Some(object) = body
+            .get_mut("error")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        // HTTP headers are already committed; carry the shutdown status in the SSE error.
+        object.insert(
+            "code".into(),
+            serde_json::Value::from(failure.status.as_u16()),
+        );
+    }
+    let body = body.to_string();
     (worker_metric_kind(failure.kind, error), body)
 }
 
@@ -380,6 +394,10 @@ async fn handler(
         Ok(bound) => bound,
         Err(error) => return reject(client_error(format, error)),
     };
+    use crate::generate_format::ReplayPolicy;
+    request.replay_policy = format
+        .replay(&request)
+        .map_or(ReplayPolicy::Disabled, ReplayPolicy::Native);
     request.tracker = Some(tracker.clone());
     let context: Context<PreprocessedRequest> =
         match preprocessed_context_from_headers(request, request_id.clone(), &headers) {
