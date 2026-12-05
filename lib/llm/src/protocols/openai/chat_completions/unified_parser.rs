@@ -1486,6 +1486,8 @@ enum NativeGrammarState {
     /// GLM's native EOF truncation check uses its grammar to distinguish unfinished
     /// calls from literal argument text.
     Glm(GlmNativeStreamState),
+    /// Replay only on a length cutoff; a prompt-supplied delimiter is never output.
+    DeepSeekV41 { source: String, prompt_bytes: usize },
 }
 
 /// Adapter ordering state for the Qwen XML dialect; source responses live longer
@@ -2005,12 +2007,12 @@ impl ChoiceState {
             parser
         };
         if family != "gpt_oss"
-            && let Some(prefix) = prefill.prefix
+            && let Some(prefix) = &prefill.prefix
         {
             // Replay only consumed structural bytes; the grammar retains ownership
             // of an optional channel label that generation has not completed yet.
             let mut output = UnifiedParserOutput::default();
-            parser.parse_into(&prefix, &mut output)?;
+            parser.parse_into(prefix, &mut output)?;
             anyhow::ensure!(
                 output.events.is_empty(),
                 "prompt prefix emitted visible output"
@@ -2022,6 +2024,12 @@ impl ChoiceState {
                     NativeGrammarState::QwenXml(QwenXmlStreamState::default())
                 } else if family == GLM47_UNIFIED_FAMILY {
                     NativeGrammarState::Glm(GlmNativeStreamState::default())
+                } else if family == DEEPSEEK_V41_UNIFIED_FAMILY {
+                    let prefix = prefill.prefix.as_deref().unwrap_or_default();
+                    NativeGrammarState::DeepSeekV41 {
+                        source: prefix.to_owned(),
+                        prompt_bytes: prefix.len(),
+                    }
                 } else {
                     NativeGrammarState::None
                 }
@@ -2144,6 +2152,7 @@ impl ChoiceState {
                 // EOF recovery needs source context; scan once there, not on every push.
                 glm.input_for_truncation_check.push_str(text);
             }
+            NativeGrammarState::DeepSeekV41 { source, .. } => source.push_str(text),
             NativeGrammarState::QwenXml(qwen) => qwen.lexical_state.observe(text),
             NativeGrammarState::None => {}
         }
@@ -2251,6 +2260,10 @@ impl ChoiceState {
 
     /// Flush buffered partial state at end of stream.
     pub(crate) fn finish(&mut self) -> Vec<UnifiedParserEvent> {
+        self.finish_for_terminal(None)
+    }
+
+    fn finish_for_terminal(&mut self, terminal: Option<FinishReason>) -> Vec<UnifiedParserEvent> {
         if self.failed {
             return Vec::new();
         }
@@ -2283,19 +2296,28 @@ impl ChoiceState {
         } else {
             self.parse_segment(&pending_qwen_opener)
         };
-        events.extend(match self.parser.finish() {
-            // `finish` now hands back the whole `UnifiedParserOutput`; this path only ever
-            // wants the ordered events out of it.
-            Ok(output) => output.events,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    family = self.family,
-                    "unified parser finish failed; recovering buffered text"
-                );
-                self.give_up("")
-            }
-        });
+        let dsml_source = match &self.native_grammar_state {
+            NativeGrammarState::DeepSeekV41 {
+                source,
+                prompt_bytes,
+            } if terminal == Some(FinishReason::Length) => Some(source.split_at(*prompt_bytes)),
+            _ => None,
+        };
+        events.extend(
+            match finish_with_length_recovery(self.parser.as_mut(), dsml_source) {
+                // `finish` now hands back the whole `UnifiedParserOutput`; this path only ever
+                // wants the ordered events out of it.
+                Ok(output) => output.events,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        family = self.family,
+                        "unified parser finish failed; recovering buffered text"
+                    );
+                    self.give_up("")
+                }
+            },
+        );
         self.append_pending_qwen_reasoning(&mut events);
         events
     }
@@ -2728,6 +2750,46 @@ fn normalize_passthrough_tool_call(
     tool_index
 }
 
+/// Normal EOF owns reasoning, literal markup and complete calls. On a length cutoff,
+/// recover only uncommitted DSML that the native scanner would otherwise discard.
+fn finish_with_length_recovery(
+    parser: &mut dyn UnifiedParser,
+    dsml_source: Option<(&str, &str)>,
+) -> anyhow::Result<UnifiedParserOutput> {
+    let mut output = parser.finish()?;
+    if let Some((prefix, generated)) = dsml_source
+        && output.events.is_empty()
+        && !generated.is_empty()
+        && (!prefix.is_empty() || generated.contains("<｜DSML｜"))
+    {
+        // finish() discards incomplete calls. Replay into the same initialized grammar
+        // to obtain its pre-EOF remainder; never replay its already committed events.
+        parser.reset();
+        let mut replay = UnifiedParserOutput::default();
+        parser.parse_into(prefix, &mut replay)?;
+        parser.parse_into(generated, &mut replay)?;
+        let pending = parser.reset();
+        let marker = pending.trim_start();
+        // Once a sibling invoke was committed the scanner's remainder no longer
+        // contains the outer opener. A cut can fall even inside the next tag name.
+        let after_invoke = !marker.is_empty()
+            && generated
+                .strip_suffix(&pending)
+                .is_some_and(|before| before.ends_with("</｜DSML｜ invoke>"));
+        if marker.starts_with("<｜DSML｜ calls>")
+            || marker.starts_with("<｜DSML｜ invoke")
+            || after_invoke
+        {
+            if generated.ends_with(&pending) {
+                output.push_text(pending);
+            } else if pending.ends_with(generated) {
+                output.push_text(generated.to_owned());
+            }
+        }
+    }
+    Ok(output)
+}
+
 /// One text delta, or nothing at all when the text is empty — an empty content chunk
 /// carries no information and clients render it as a stray empty string.
 fn text_delta(text: String) -> Vec<UnifiedParserEvent> {
@@ -2773,12 +2835,31 @@ pub(crate) fn parse_complete(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn parse_complete_with_policy(
     family: &str,
     content: &str,
     guided_tool_constraint: &GuidedToolConstraint,
     tool_definitions: &[ToolDefinition],
     policy: UnifiedRequestPolicy,
+) -> anyhow::Result<CompleteOutput> {
+    parse_complete_for_terminal(
+        family,
+        content,
+        guided_tool_constraint,
+        tool_definitions,
+        policy,
+        None,
+    )
+}
+
+pub(crate) fn parse_complete_for_terminal(
+    family: &str,
+    content: &str,
+    guided_tool_constraint: &GuidedToolConstraint,
+    tool_definitions: &[ToolDefinition],
+    policy: UnifiedRequestPolicy,
+    terminal: Option<FinishReason>,
 ) -> anyhow::Result<CompleteOutput> {
     let policy = policy.under(guided_tool_constraint);
     // A remote frontend may reconstruct guided JSON even when the backend returned
@@ -2792,6 +2873,7 @@ pub(crate) fn parse_complete_with_policy(
         tool_definitions,
         mode.clone(),
         policy,
+        terminal,
     ) {
         Err(guided_error) if !matches!(mode, UnifiedToolOutputMode::Native) => {
             match parse_complete_in_mode(
@@ -2801,6 +2883,7 @@ pub(crate) fn parse_complete_with_policy(
                 tool_definitions,
                 UnifiedToolOutputMode::Native,
                 policy,
+                terminal,
             ) {
                 Ok(parsed)
                     if !parsed.tool_calls.is_empty()
@@ -2831,6 +2914,7 @@ fn parse_complete_in_mode(
     tool_definitions: &[ToolDefinition],
     effective_mode: UnifiedToolOutputMode,
     policy: UnifiedRequestPolicy,
+    terminal: Option<FinishReason>,
 ) -> anyhow::Result<CompleteOutput> {
     let tools = to_v2_tools(Some(tool_definitions));
     let mut parser = create_unified_parser_for_family(family, &tools)?;
@@ -2853,6 +2937,10 @@ fn parse_complete_in_mode(
     .transpose()?
     .flatten();
     let content = &content[..incomplete_start.unwrap_or(content.len())];
+    let dsml_source = (terminal == Some(FinishReason::Length)
+        && family == DEEPSEEK_V41_UNIFIED_FAMILY
+        && matches!(effective_mode, UnifiedToolOutputMode::Native))
+    .then_some(("", content));
     parser.initialize_request(UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
             && matches!(&effective_mode, UnifiedToolOutputMode::Native)
@@ -2873,7 +2961,9 @@ fn parse_complete_in_mode(
     let mut tool_calls = Vec::new();
     let mut output = UnifiedParserOutput::default();
     parser.parse_into(content, &mut output)?;
-    output.events.extend(parser.finish()?.events);
+    output
+        .events
+        .extend(finish_with_length_recovery(parser.as_mut(), dsml_source)?.events);
     let completed_indices: HashSet<_> = output
         .events
         .iter()
@@ -3939,7 +4029,7 @@ where
                         state
                             .pending_parsed_tool_calls
                             .clone_from(&record.pending_parsed_tool_calls);
-                        let deltas = state.finish();
+                        let deltas = state.finish_for_terminal(original.finish_reason);
                         let flushed = state.choices_for(
                             &empty_choice(original.index),
                             deltas,
@@ -4226,7 +4316,7 @@ where
                     .is_some_and(|record| record.finished);
                 if terminal.is_some() {
                     if !already_finished {
-                        deltas.extend(state.finish());
+                        deltas.extend(state.finish_for_terminal(terminal));
                     }
                     records.entry(original.index).or_default().finished = true;
                 }
@@ -4563,6 +4653,95 @@ pub(crate) mod tests {
         assert_eq!(
             configured_family(None, Some("deepseek_v41")),
             Some("deepseek_v41")
+        );
+    }
+
+    #[tokio::test]
+    async fn deepseek_v41_stream_length_preserves_unfinished_calls_as_content() {
+        let complete = r#"<｜DSML｜ calls><｜DSML｜ invoke name="ping"></｜DSML｜ invoke>"#;
+        let partial =
+            r#"<｜DSML｜ invoke name="next"><｜DSML｜ parameter name="city" string="true">東京"#;
+        let tool = || LogicalEvent::Tool {
+            index: 0,
+            name: Some("ping".into()),
+            arguments: "{}".into(),
+        };
+        for (input, expected) in [
+            (
+                "<｜DSML｜ calls>\n<｜DS".into(),
+                vec![LogicalEvent::Text("<｜DSML｜ calls>\n<｜DS".into())],
+            ),
+            (
+                format!("<think>plan</think>answer<｜DSML｜ calls>{partial}"),
+                vec![
+                    LogicalEvent::Reasoning("plan".into()),
+                    LogicalEvent::Text(format!("answer<｜DSML｜ calls>{partial}")),
+                ],
+            ),
+            (
+                format!("{complete}{partial}"),
+                vec![tool(), LogicalEvent::Text(partial.into())],
+            ),
+            (
+                format!("{complete}<｜DS"),
+                vec![tool(), LogicalEvent::Text("<｜DS".into())],
+            ),
+            (
+                format!("{complete}unparsed"),
+                vec![tool(), LogicalEvent::Text("unparsed".into())],
+            ),
+            (format!("{complete}</｜DSML｜ calls>"), vec![tool()]),
+            (
+                "<think>literal `<｜DSML｜ calls>`".into(),
+                vec![LogicalEvent::Reasoning("literal `<｜DSML｜ calls>`".into())],
+            ),
+        ] {
+            let mut terminal = chunk("", false);
+            let choice = &mut terminal.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.content = None;
+            choice.finish_reason = Some(FinishReason::Length);
+            let messages = input
+                .chars()
+                .map(|ch| chunk(&ch.to_string(), false))
+                .chain([terminal])
+                .collect::<Vec<_>>();
+            let responses = apply_stream(
+                stream::iter(messages),
+                Some(weather_tools()),
+                None,
+                false,
+                UnifiedParserStartingState::None,
+                DEEPSEEK_V41_UNIFIED_FAMILY,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert_eq!(logical_events(&responses), expected);
+            assert_eq!(
+                collect_choices(&responses).last().unwrap().finish_reason,
+                Some(FinishReason::Length)
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_v41_length_returns_only_generated_bytes_of_a_prefilled_block() {
+        // Use a prompt-owned token to open the block, as in a partial assistant turn.
+        let prefix = "<｜DSML｜ calls>";
+        let mut state = ChoiceState::new(
+            DEEPSEEK_V41_UNIFIED_FAMILY,
+            &[],
+            StreamPrefill {
+                starting_state: UnifiedParserStartingState::None,
+                prefix: Some(prefix.into()),
+            },
+            UnifiedToolOutputMode::Native,
+            true,
+            argument_framing(&GuidedToolConstraint::None),
+        )
+        .unwrap();
+        assert!(state.push("partial").is_empty());
+        assert!(
+            matches!(&state.finish_for_terminal(Some(FinishReason::Length))[..], [UnifiedParserEvent::Text(s)] if s == "partial")
         );
     }
 

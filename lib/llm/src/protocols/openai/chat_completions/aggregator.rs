@@ -813,7 +813,7 @@ impl DeltaAggregator {
                 {
                     continue;
                 }
-                match super::unified_parser::parse_complete_with_policy(
+                match super::unified_parser::parse_complete_for_terminal(
                     family,
                     &choice.text,
                     &parsing_options.guided_tool_constraint,
@@ -823,6 +823,7 @@ impl DeltaAggregator {
                         structured_response: parsing_options.structured_response,
                         ..Default::default()
                     },
+                    choice.finish_reason,
                 ) {
                     Ok(parsed) => {
                         if choice.index == 0
@@ -3704,6 +3705,38 @@ mod tests {
         );
         assert_eq!(tool_calls[0].function.name, "get_weather");
         assert_eq!(tool_calls[0].function.arguments, "{\"location\":\"SF\"}");
+    }
+
+    #[tokio::test]
+    async fn deepseek_v41_batch_length_preserves_unfinished_calls_as_content() {
+        use dynamo_protocols::types::FinishReason;
+        let complete =
+            r#"<｜DSML｜ calls><｜DSML｜ invoke name="ping"></｜DSML｜ invoke></｜DSML｜ calls>"#;
+        for (input, expected_content, calls) in [
+            ("<｜DSML｜ calls>\n<｜DS", "<｜DSML｜ calls>\n<｜DS", 0),
+            (
+                "answer<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\">半",
+                "answer<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\">半",
+                0,
+            ),
+            (complete, "", 1),
+        ] {
+            let delta = create_test_delta(0, input, None, Some(FinishReason::Length), None, None);
+            let response = DeltaAggregator::apply(
+                Box::pin(stream::iter([delta])),
+                ParsingOptions::new(Some("deepseek_v41".into()), Some("deepseek_v41".into())),
+            )
+            .await
+            .unwrap();
+            let choice = &response.inner.choices[0];
+            assert_eq!(
+                choice.message.content,
+                (!expected_content.is_empty())
+                    .then(|| ChatCompletionMessageContent::Text(expected_content.into()))
+            );
+            assert_eq!(choice.message.tool_calls.iter().flatten().count(), calls);
+            assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+        }
     }
 
     #[tokio::test]
