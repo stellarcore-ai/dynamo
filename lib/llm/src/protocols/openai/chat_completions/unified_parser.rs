@@ -4666,7 +4666,9 @@ pub(crate) mod tests {
             name: Some("ping".into()),
             arguments: "{}".into(),
         };
-        for (input, expected) in [
+        let eof_text = "answer\n\n<｜DSML｜ invoke";
+        let bare = "answer\n\n<｜DSML｜ invoke name=\"lookup\">Osa";
+        for (input, expected, reason) in [
             (
                 "<｜DSML｜ calls>\n<｜DS".into(),
                 vec![LogicalEvent::Text("<｜DSML｜ calls>\n<｜DS".into())],
@@ -4695,11 +4697,20 @@ pub(crate) mod tests {
                 "<think>literal `<｜DSML｜ calls>`".into(),
                 vec![LogicalEvent::Reasoning("literal `<｜DSML｜ calls>`".into())],
             ),
-        ] {
+            (eof_text.into(), vec![LogicalEvent::Text(eof_text.into())]),
+            (bare.into(), vec![LogicalEvent::Text(bare.into())]),
+        ]
+        .into_iter()
+        .map(|(input, expected)| (input, expected, FinishReason::Length))
+        .chain([(
+            String::from("answer<｜DSML｜ calls><｜DS"),
+            vec![LogicalEvent::Text("answer".into())],
+            FinishReason::Stop,
+        )]) {
             let mut terminal = chunk("", false);
             let choice = &mut terminal.data.as_mut().unwrap().inner.choices[0];
             choice.delta.content = None;
-            choice.finish_reason = Some(FinishReason::Length);
+            choice.finish_reason = Some(reason);
             let messages = input
                 .chars()
                 .map(|ch| chunk(&ch.to_string(), false))
@@ -4718,7 +4729,7 @@ pub(crate) mod tests {
             assert_eq!(logical_events(&responses), expected);
             assert_eq!(
                 collect_choices(&responses).last().unwrap().finish_reason,
-                Some(FinishReason::Length)
+                Some(reason)
             );
         }
     }

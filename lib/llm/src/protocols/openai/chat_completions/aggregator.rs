@@ -3712,16 +3712,28 @@ mod tests {
         use dynamo_protocols::types::FinishReason;
         let complete =
             r#"<｜DSML｜ calls><｜DSML｜ invoke name="ping"></｜DSML｜ invoke></｜DSML｜ calls>"#;
-        for (input, expected_content, calls) in [
-            ("<｜DSML｜ calls>\n<｜DS", "<｜DSML｜ calls>\n<｜DS", 0),
+        for (input, expected_content, calls, reason) in [
+            (
+                "<｜DSML｜ calls>\n<｜DS",
+                "<｜DSML｜ calls>\n<｜DS",
+                0,
+                FinishReason::Length,
+            ),
             (
                 "answer<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\">半",
                 "answer<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\">半",
                 0,
+                FinishReason::Length,
             ),
-            (complete, "", 1),
+            (complete, "", 1, FinishReason::Length),
+            (
+                "answer<｜DSML｜ calls><｜DS",
+                "answer",
+                0,
+                FinishReason::Stop,
+            ),
         ] {
-            let delta = create_test_delta(0, input, None, Some(FinishReason::Length), None, None);
+            let delta = create_test_delta(0, input, None, Some(reason), None, None);
             let response = DeltaAggregator::apply(
                 Box::pin(stream::iter([delta])),
                 ParsingOptions::new(Some("deepseek_v41".into()), Some("deepseek_v41".into())),
@@ -3735,7 +3747,7 @@ mod tests {
                     .then(|| ChatCompletionMessageContent::Text(expected_content.into()))
             );
             assert_eq!(choice.message.tool_calls.iter().flatten().count(), calls);
-            assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+            assert_eq!(choice.finish_reason, Some(reason));
         }
     }
 

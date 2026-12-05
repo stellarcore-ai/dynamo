@@ -3828,9 +3828,8 @@ async fn chat_completions(
                 .get_chat_engine_with_parsing()
                 .map_err(|e| ErrorMessage::from_model_error(&e))
         })
-        .map_err(|err_response| {
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
+        .inspect_err(|err_response| {
+            inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
     // Beam route, before generic validation (which rejects what these normalize): a
@@ -4616,9 +4615,8 @@ async fn responses(
                 .get_chat_engine_with_parsing()
                 .map_err(|e| ErrorMessage::from_model_error(&e))
         })
-        .map_err(|err_response| {
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
+        .inspect_err(|err_response| {
+            inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
     // The Responses API is converted to the same chat request contract. Narrow
